@@ -22,6 +22,7 @@ import math
 import os
 import re
 import secrets
+import shutil
 import signal
 import stat
 import subprocess
@@ -145,7 +146,15 @@ FRESH_START_SKIPS = {
     "phase4b": ("--skip-analysis", "--skip-specgen", "--skip-harness", "--skip-validate", "--skip-confirmation"),
 }
 
-USAGE = """
+# A checker is registered by its backend script. Keep names to a single filename.
+CHECKERS = sorted(
+    path.stem
+    for path in (SPECULAR_ROOT / "scripts/tlc/backends").glob("*.sh")
+    if path.is_file() and re.fullmatch(r"[a-z][a-z0-9_-]*", path.stem)
+)
+CHECKER_HELP = f"  --checker=NAME         Model checker ({', '.join(CHECKERS)}; default: tlc)"
+
+USAGE = f"""
 Full Specular pipeline: Code Analysis → Spec Generation → Harness Generation → Validation + Bug Hunting → Bug Confirmation → Bug Classification
 
 Runs all phases with optional review agents between each phase.
@@ -194,6 +203,7 @@ Options:
   --agent=NAME           Agent adapter to use (default: claude-code; e.g., claude-code, codex, copilot-cli, cursor-cli, kiro-cli, opencode, pi, agy)
   --agent-config=PATH    JSON file selecting an agent/model profile per phase
   --claude-alias=NAME    Claude CLI profile (default: claude)
+{CHECKER_HELP}
   --model=NAME           Model forwarded to every agent adapter
   --effort=LEVEL         Reasoning effort forwarded to every agent adapter
   --artifact=PATH        Path to system artifact/source code
@@ -447,6 +457,8 @@ class Pipeline:
         self._orchestration_requested: str | None = None
         # Attach notes logged inside pipeline.log (e.g. restored prompt toggles).
         self.resume_notices: list[str] = []
+        self.checker = "tlc"
+        self._checker_given = False
         self.agent = "claude-code"
         self._agent_given = False
         self.agent_config_path: Path | None = None
@@ -623,6 +635,13 @@ class Pipeline:
                         file=sys.stderr,
                     )
                     return 1
+            elif arg.startswith("--checker="):
+                checker = arg.split("=", 1)[1]
+                if self._checker_given or checker not in CHECKERS:
+                    print(f"ERROR: --checker requires one of {', '.join(CHECKERS)}", file=sys.stderr)
+                    return 1
+                self.checker = checker
+                self._checker_given = True
             elif arg.startswith("--agent="):
                 self.agent = arg.split("=", 1)[1]
                 self._agent_given = True
@@ -752,6 +771,10 @@ class Pipeline:
         if self.keep_original and not self.isolate:
             print("ERROR: --keep-original conflicts with --no-isolate", file=sys.stderr)
             return 1
+        if error := self._checker_error():
+            print(f"ERROR: {error}", file=sys.stderr)
+            return 1
+
         memory_limit = self.tlc_memory_limit
         if memory_limit is None:
             memory_limit = os.environ.get(MEMORY_LIMIT_ENV) or None
@@ -1169,6 +1192,14 @@ class Pipeline:
             for route, (phase, fallback) in self._route_specs().items()
         }
 
+    def _checker_error(self) -> str | None:
+        if self.dry_run or self.checker == "tlc":
+            return None
+        bundled = SPECULAR_ROOT / "lib" / self.checker
+        if not shutil.which(str(bundled)) and not shutil.which(self.checker):
+            return f"--checker={self.checker} requires {self.checker} on PATH or at {bundled}"
+        return None
+
     def _resume_configuration_document(self) -> dict[str, Any]:
         default = self._resumable_selection(self._agent_selection())
         routes = self._resumable_routes()
@@ -1176,6 +1207,7 @@ class Pipeline:
             # Single-session runs use version 2, so Specular releases without single-session
             # orchestration refuse to resume them instead of continuing them as phased.
             "version": 2 if self.orchestration == "single-session" else 1,
+            "checker": self.checker,
             "default": self._selection_document(default),
             "routes": (
                 {name: self._selection_document(selection) for name, selection in routes.items()}
@@ -1265,6 +1297,14 @@ class Pipeline:
             )
         if raw.get("version") == 2 and raw.get("orchestration") != "single-session":
             raise resumelib.ResumeError("invalid stored orchestration mode")
+        stored_checker = raw.get("checker", "tlc")
+        if stored_checker not in CHECKERS:
+            raise resumelib.ResumeError("invalid stored --checker")
+        if self._checker_given and self.checker != stored_checker:
+            raise resumelib.ResumeError(f"this run uses --checker={stored_checker}; start a new run to change it")
+        self.checker = stored_checker
+        if error := self._checker_error():
+            raise resumelib.ResumeError(error)
         self._restore_orchestration(raw)
         self._restore_prompt_toggles(raw, allow_overrides=allow_overrides)
         stored_ci_init = raw.get("ci_init", False)
@@ -2071,6 +2111,7 @@ class Pipeline:
             "argv": self.argv,
             "targets": self.targets,
             "agent": default_selection.agent,
+            "checker": self.checker,
             "model": model,
             "effort": effort,
             **(
@@ -3563,6 +3604,7 @@ class Pipeline:
             sanitize_snapshot_git_environment(env)
         env.update(
             {
+                "SPECULAR_TLC_BACKEND": self.checker,
                 "SPECULAR_RATE_LIMIT_REACTIVE": "1",
                 "SPECULAR_RATE_LIMIT_RETRIES": str(RATE_LIMIT_RETRIES),
                 "SPECULAR_QUOTA_5H": self.quota_5h,
@@ -4468,6 +4510,7 @@ class Pipeline:
                 print(f"  {', '.join(route_names)}: {text}")
         memory_limit = self.tlc_memory_limit or os.environ.get(MEMORY_LIMIT_ENV) or "auto (80% available)"
         worker_limit = self.tlc_worker_limit or os.environ.get(WORKER_LIMIT_ENV) or "unbounded (report only)"
+        print(f"Checker:      {self.checker}")
         print(f"TLC memory:   {memory_limit}")
         print(f"TLC workers:  {worker_limit}")
         if self.guidance_path is not None:

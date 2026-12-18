@@ -409,6 +409,18 @@ specular run --tlc-memory-limit=64G ...
 
 The budget covers TLC heap and direct memory only, so leave headroom for the OS and other JVM memory. For an individual phase or an interactive agent session, use `SPECULAR_TLC_MEMORY_LIMIT=64G`. TLC workers are not limited by default; `--tlc-worker-limit=N` sets a total for the run.
 
+### WarpSpec
+
+TLC is the default. To use [WarpSpec](https://github.com/praveenperera/warpspec) for model checking and simulation, install the native `warpspec` executable in `lib/` or on `PATH` (tested with 0.4.0).
+
+```bash
+specular run mysys --artifact=/path/to/repo --checker=warpspec
+```
+
+The run uses `warpspec tlc` for model checks, including those launched through the TLC task tools. Resuming a run keeps its checker. Start a new run to switch checkers. Implementation trace validation still uses TLC. If WarpSpec is missing or rejects a check, Specular reports the error without switching engines.
+
+For WarpSpec, `-m` and `-M` reserve their sum against the shared budget (1G each by default). They do not cap native memory use. Increase the reservation for larger models before running checks concurrently. Checkpoints default to off. WarpSpec cannot combine `-C` with checkpointing or simulation. The `-A` flag requires TLC. With `-C`, check the log for violations even if the process exits successfully. Omit `-C` when requesting a JSON counterexample with `-j`.
+
 ## Resuming a Run
 
 Use a stable ID when a run may need to be resumed:
@@ -487,6 +499,7 @@ specular run [options] "name|owner/repository|language|reference"
 | `--dry-run` | Print the step commands without starting agents; still creates the run's metadata and log |
 | `--agent=NAME` | Select `claude-code`, `codex`, `copilot-cli`, `cursor-cli`, `kiro-cli`, `opencode`, `pi`, or `agy` |
 | `--agent-config=PATH` | Select agent/LLM profiles by pipeline phase from a JSON file |
+| `--checker=NAME` | Select the model checker for a run (default `tlc`). See `specular run --help` for the available choices |
 | `--model=NAME` | Override the configured model |
 | `--effort=LEVEL` | Override reasoning effort |
 | `--artifact=PATH` | Set the target source checkout |

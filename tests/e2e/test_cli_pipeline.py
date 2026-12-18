@@ -99,6 +99,7 @@ class CliE2E(unittest.TestCase):
             # These tests replace adapter scripts, not native CLI binaries.
             fixture.write("check_agents = lambda agents: None\n")
         shutil.copytree(REAL_LAUNCH, root / "scripts" / "launch", ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copytree(REAL_ROOT / "scripts/tlc/backends", root / "scripts/tlc/backends")
         (root / "scripts" / "exp").mkdir(parents=True, exist_ok=True)
         shutil.copy2(REAL_SCHEDULER, root / "scripts" / "exp" / "scheduler.sh")
         for c in case_dirs:
@@ -188,6 +189,17 @@ class CliE2E(unittest.TestCase):
         # neither the launch cwd nor the canonical case dir is written
         self.assertFalse((work / ".specular-output").exists(), "launch cwd polluted")
         self.assertFalse((root / "case-studies" / "footest" / ".specular-output").exists(), "case dir polluted")
+
+    def test_checker_choice_comes_from_backend_files(self) -> None:
+        root = self.specroot()
+        work = self.workdir()
+        (root / "scripts/tlc/backends/example.sh").write_text("prepare_backend() { prepare_native; }\n")
+        for args in (["run", "--help"], ["run", "--incremental", "--help"]):
+            help_text = self.run_cli(root, args, cwd=work).stdout
+            self.assertIn("example", next(line for line in help_text.splitlines() if "--checker=" in line))
+        proc = self.run_cli(root, ["run", "--checker=example", "--dry-run", "footest"], cwd=work)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(json.loads((self.sole_run_dir(root) / "run.json").read_text())["checker"], "example")
 
     def test_run_dry_run_sequences_phases(self) -> None:
         root = self.specroot()

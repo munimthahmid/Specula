@@ -44,6 +44,7 @@ class RunModelCheckTests(unittest.TestCase):
             destination = self.root / relative
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(REPO_ROOT / relative, destination)
+        shutil.copytree(REPO_ROOT / "scripts/tlc/backends", self.root / "scripts/tlc/backends")
         (self.root / "scripts/infra/run_model_check.sh").symlink_to("../tlc/run_model_check.sh")
         shutil.copy2(REPO_ROOT / "src/specular/tlc_resources.py", self.root / "src/specular/tlc_resources.py")
 
@@ -83,6 +84,7 @@ class RunModelCheckTests(unittest.TestCase):
             "SPECULAR_WORK_DIR",
             "SPECULAR_STOP_GATE_WORK_DIR",
             "SPECULAR_TLC_ADMISSION_STATUS",
+            "SPECULAR_TLC_BACKEND",
             "SPECULAR_TLC_MEMORY_LIMIT",
             "SPECULAR_TLC_WORKER_LIMIT",
             "SPECULAR_TLC_RESOURCE_DIR",
@@ -126,9 +128,9 @@ class RunModelCheckTests(unittest.TestCase):
             str(self.work / log_name),
         ]
 
-    def run_wrapper(self, env: dict[str, str], log_name: str) -> subprocess.CompletedProcess[str]:
+    def run_wrapper(self, env: dict[str, str], log_name: str, *options: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            [str(self.root / "scripts/tlc/run_model_check.sh"), *self.wrapper_args(log_name)],
+            [str(self.root / "scripts/tlc/run_model_check.sh"), *self.wrapper_args(log_name), *options],
             cwd=self.work,
             env=env,
             capture_output=True,
@@ -137,6 +139,58 @@ class RunModelCheckTests(unittest.TestCase):
             check=False,
             pass_fds=(int(env["SPECULAR_TLC_TOOL_LIFELINE_FD"]),) if "SPECULAR_TLC_TOOL_LIFELINE_FD" in env else (),
         )
+
+    def test_warpspec_uses_tlc_flags_without_java(self) -> None:
+        (self.root / "lib/tla2tools.jar").unlink()
+        (self.bin / "java").rename(self.bin / "warpspec")
+        env = self.env(SPECULAR_TLC_BACKEND="warpspec", FAKE_JAVA_EXIT="12")
+        result = self.run_wrapper(env, "warp.log", "-j", "my trace.json")
+        self.assertEqual(result.returncode, 12, result.stdout + result.stderr)
+        argv = self.java_log.read_text().splitlines()
+        self.assertEqual(argv[:4], ["tlc", "-config", str(self.config), str(self.spec)])
+        workers = argv[argv.index("-workers") + 1]
+        self.assertIn(f"this request workers: {workers} (auto)", result.stdout)
+        self.assertIn("-deadlock", argv)
+        self.assertNotIn("-checkpoint", argv)
+        self.assertEqual(argv[argv.index("-dumpTrace") + 1 :][:2], ["json", "my trace.json"])
+        self.assertFalse(Path(argv[argv.index("-metadir") + 1]).exists())
+
+    def test_native_backend_defaults_allow_continue_on_a_small_budget(self) -> None:
+        (self.root / "scripts/tlc/backends/example.sh").write_text("prepare_backend() { prepare_native; }\n")
+        (self.bin / "java").rename(self.root / "lib/example")
+        result = subprocess.run(
+            [str(self.root / "scripts/tlc/run_model_check.sh"), "-s", "MC.tla", "-c", "MC.cfg", "-w", "1", "-C"],
+            cwd=self.work,
+            env=self.env(SPECULAR_TLC_BACKEND="example"),
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("this request: 2 GiB", result.stdout)
+        self.assertNotIn("No errors found", result.stdout)
+        argv = self.java_log.read_text().splitlines()
+        self.assertIn("-continue", argv)
+        self.assertNotIn("-checkpoint", argv)
+
+    def test_warpspec_respects_resource_budget_and_rejects_jvm_options(self) -> None:
+        (self.bin / "warpspec").symlink_to(self.bin / "java")
+        env = self.env(SPECULAR_TLC_BACKEND="warpspec")
+        rejected = self.run_wrapper(env, "budget.log", "-m", "4G")
+        self.assertEqual(rejected.returncode, 2, rejected.stdout + rejected.stderr)
+        self.assertIn("result: rejected", rejected.stdout)
+        for options in (("-A",), ("-C", "-k", "10")):
+            result = self.run_wrapper(env, "options.log", *options)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn(options[0], result.stdout)
+        self.assertFalse(self.java_log.exists())
+
+    def test_unknown_backend_fails_before_starting_tlc(self) -> None:
+        for name in ("invalid", "../run_model_check"):
+            result = self.run_wrapper(self.env(SPECULAR_TLC_BACKEND=name), "unknown.log")
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("checker", result.stdout)
+        self.assertFalse(self.java_log.exists())
 
     def test_explicit_worker_budget_rejects_before_java_starts(self) -> None:
         result = self.run_wrapper(self.env(SPECULAR_TLC_WORKER_LIMIT="4"), "rejected.log")

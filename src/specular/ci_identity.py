@@ -18,7 +18,7 @@ SPECULAR_ROOT = Path(__file__).resolve().parents[2]
 @lru_cache(maxsize=1)
 def method_digest() -> str:
     digest = hashlib.sha256()
-    for folder in ("src/specular", "skills", "scripts/launch"):
+    for folder in ("src/specular", "skills", "scripts/launch", "scripts/tlc"):
         for path in sorted((SPECULAR_ROOT / folder).rglob("*")):
             if path.is_file() and "__pycache__" not in path.parts and path.suffix in {".py", ".md", ".sh", ".yaml"}:
                 digest.update(path.relative_to(SPECULAR_ROOT).as_posix().encode())
@@ -43,6 +43,7 @@ def check_key(pipeline: CIPipeline, guidance: str) -> str | None:
         "profile": pipeline.claude_alias,
         "max_turns": pipeline.max_turns,
         "guidance": guidance,
+        "checker": pipeline.checker,
         "memory": pipeline.tlc_memory_limit or os.environ.get("SPECULAR_TLC_MEMORY_LIMIT") or "auto",
         "workers": pipeline.tlc_worker_limit or os.environ.get("SPECULAR_TLC_WORKER_LIMIT"),
         "environment": os.environ.get("SPECULAR_CI_ENVIRONMENT", ""),

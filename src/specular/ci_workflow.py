@@ -21,7 +21,7 @@ from specular.ci_inheritance import register_candidate
 from specular.ci_store import CIError, CIStore, freeze_source, git, read_json, write_json
 from specular.context_control import CONFIRMATION_REQUEST, CONFIRMATION_YIELD_RC
 from specular.output_index import BYOM_REPORT_FILENAME
-from specular.pipelinelib import Pipeline, _valid_run_id
+from specular.pipelinelib import CHECKER_HELP, Pipeline, _valid_run_id
 from specular.snapshotlib import load_sources
 
 INCREMENTAL_PHASE_OPTIONS = frozenset({"--legacy-confirm", "--max-repair-rounds"})
@@ -68,7 +68,7 @@ def failure_result(
     return result
 
 
-INCREMENTAL_USAGE = """
+INCREMENTAL_USAGE = f"""
 Incremental Specular CI: one update conversation with parallel bug confirmation.
 
 Usage:
@@ -82,6 +82,7 @@ Options:
   --revision=REF         Require the source checkout to be at this Git revision
   --run-id=ID            Resume an unfinished conversation with its saved configuration
   --agent=NAME           Agent adapter (default: claude-code)
+{CHECKER_HELP}
   --model=NAME           Default model for the workflow and confirmation
   --effort=LEVEL         Default reasoning effort
   --agent-config=PATH    Use default_profile for the update conversation; phases.confirm
@@ -444,6 +445,7 @@ class CIPipeline(Pipeline):
             self.guidance_text = self.inputs["guidance"]
         self.stage_guidance(names)
         self.initialize_resource_summaries(names)
+        print(f"Checker:      {self.checker}")
         print(f"CI directory: {self.ci_dir}\nRun: {self.run_id}\nSource update: {self.run_dir}/source.diff")
         work = Path(self.get_work_dir(names[0]))
         request_path = work / CONFIRMATION_REQUEST

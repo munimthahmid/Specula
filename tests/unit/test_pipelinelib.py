@@ -1015,6 +1015,53 @@ class TestParsing(TmpCwd):
         self.assertEqual(p.tlc_worker_limit, "24")
         self.assertEqual(p.targets, ["t|g|l|r"])
 
+    def test_missing_checker_fails_before_launch(self) -> None:
+        with mock.patch("shutil.which", return_value=None), contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(pl.Pipeline().parse_args(["--checker=warpspec"]), 1)
+        self.assertIn("warpspec on PATH", err.getvalue())
+
+    def test_invalid_checker_is_rejected_at_parse(self) -> None:
+        for value in ("", "unknown"):
+            err = io.StringIO()
+            with self.subTest(value=value), contextlib.redirect_stderr(err):
+                self.assertEqual(pl.Pipeline().parse_args([f"--checker={value}", "t|g|l|r"]), 1)
+                self.assertIn("--checker", err.getvalue())
+
+    def test_resume_preserves_checker(self) -> None:
+        initial = pl.Pipeline()
+        self.assertIsNone(initial.parse_args(["--dry-run", "--checker=warpspec", "t|g|l|r"]))
+        stored = initial._resume_configuration_document()
+        self.assertEqual(stored["checker"], "warpspec")
+
+        for fresh in (False, True):
+            with self.subTest(fresh=fresh):
+                options = ["--dry-run", "--run-id=test"]
+                if fresh:
+                    options.append("--fresh-context")
+                resumed = pl.Pipeline()
+                self.assertIsNone(resumed.parse_args(options))
+                resumed._restore_resume_configuration(stored, allow_overrides=fresh)
+                self.assertEqual(resumed.checker, "warpspec")
+
+                conflicting = pl.Pipeline()
+                self.assertIsNone(conflicting.parse_args([*options, "--checker=tlc"]))
+                with self.assertRaisesRegex(resumelib.ResumeError, "--checker"):
+                    conflicting._restore_resume_configuration(stored, allow_overrides=fresh)
+
+    def test_resume_defaults_legacy_checker_to_tlc(self) -> None:
+        with mock.patch.dict(os.environ, {"SPECULAR_TLC_BACKEND": "warpspec"}):
+            p = pl.Pipeline()
+            self.assertIsNone(p.parse_args([]))
+            stored = p._resume_configuration_document()
+            self.assertEqual(stored.pop("checker"), "tlc")
+            p._restore_resume_configuration(stored)
+            self.assertEqual(p.checker, "tlc")
+
+            conflicting = pl.Pipeline()
+            self.assertIsNone(conflicting.parse_args(["--dry-run", "--run-id=test", "--checker=warpspec"]))
+            with self.assertRaisesRegex(resumelib.ResumeError, "--checker"):
+                conflicting._restore_resume_configuration(stored)
+
     def test_byom_accepts_file_or_directory_and_multiple_targets(self) -> None:
         model = self.tmp / "Model.tla"
         model.write_text("---- MODULE Model ----\n====\n")
@@ -4070,6 +4117,15 @@ class TestRunLauncherExitCodes(TmpCwd):
         p.claude_alias = "work"
         p._run_launcher("fake.sh", [])
         self.assertEqual(captured.read_text().splitlines(), ["1", "2", "81", "91", "4", "work"])
+
+    def test_phase_receives_run_checker_even_with_a_different_ambient_setting(self) -> None:
+        captured = self.tmp / "checker"
+        for flags, ambient, expected in (([], "warpspec", "tlc"), (["--checker=warpspec"], "tlc", "warpspec")):
+            with self.subTest(flags=flags), mock.patch.dict(os.environ, {"SPECULAR_TLC_BACKEND": ambient}):
+                p = self._pipeline(f'echo "$SPECULAR_TLC_BACKEND" > "{captured}"\n')
+                self.assertIsNone(p.parse_args(["--dry-run", *flags]))
+                p._run_launcher("fake.sh", [])
+                self.assertEqual(captured.read_text().strip(), expected)
 
     def test_phase_receives_explicit_tlc_resource_limits(self) -> None:
         captured = self.tmp / "resources"

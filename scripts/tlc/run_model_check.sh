@@ -5,13 +5,13 @@
 # ex: nohup ../../../../../../scripts/tlc/run_model_check.sh -s MCetcdraft.tla -c MCetcdraft.cfg -m 50G -w 90 -t 120 -D -S -p 200 -n 99999999 -A -o nohup.out & 
 ################################################################################
 
-# Default Defaults
-MEMORY="50G"
-OFFHEAP_MEMORY="200G"
+# Checker-specific defaults are applied after argument parsing.
+MEMORY=""
+OFFHEAP_MEMORY=""
 WORKERS="auto"
 TIMEOUT_MINUTES=180
 MAX_DEPTH=0
-CHECKPOINT_MINUTES=10
+CHECKPOINT_MINUTES=""
 LOG_FILE=""
 SPEC_FILE=""
 CONFIG_FILE=""
@@ -33,8 +33,8 @@ usage() {
     echo "  -c FILE    Config file (.cfg)"
     echo ""
     echo "General Options:"
-    echo "  -m MEM     Memory limit (default: 50G)"
-    echo "  -M MEM     Off-heap memory limit (default: 200G)"
+    echo "  -m MEM     Heap reservation (TLC: 50G, native: 1G)"
+    echo "  -M MEM     Off-heap reservation (TLC: 200G, native: 1G)"
     echo "  -w NUM     Workers (default: auto)"
     echo "  -t MIN     Timeout in minutes (default: 180)"
     echo "  -o FILE    Output log file (default: generated timestamp)"
@@ -48,7 +48,7 @@ usage() {
     echo ""
     echo "Model Checking Options:"
     echo "  -d NUM     Max depth (default: 0, no limit)"
-    echo "  -k MIN     Checkpoint interval (default: 10)"
+    echo "  -k MIN     Checkpoint interval (TLC: 10, native: 0)"
     echo "  -D         Enable deadlock checking"
     echo "  -C         Continue after finding errors (find all violations)"
     echo "  -A         Enable action composition (cdot) support"
@@ -111,25 +111,26 @@ if [ -z "$LOG_FILE" ]; then
     fi
 fi
 
-# Resolve one runtime root for every bundled TLC dependency. A relocated
-# wrapper may be reached through a symlink, while SPECULAR_ROOT points at the
-# installed Specular tree that owns the jars, guard, and worker probe.
+# The same runtime root supplies the backend, resource guard and bundled tools.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PROJECT_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
-RUNTIME_ROOT="$PROJECT_ROOT"
-if [ ! -f "$RUNTIME_ROOT/lib/tla2tools.jar" ] \
-    && [ -n "${SPECULAR_ROOT:-}" ] \
-    && [ -f "$SPECULAR_ROOT/lib/tla2tools.jar" ]; then
-    RUNTIME_ROOT="$(cd "$SPECULAR_ROOT" && pwd)" || {
-        echo "Error: cannot resolve SPECULAR_ROOT: $SPECULAR_ROOT"
-        exit 1
-    }
+RUNTIME_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+BACKEND="${SPECULAR_TLC_BACKEND:-tlc}"
+if ! [[ "$BACKEND" =~ ^[a-z][a-z0-9_-]*$ ]]; then
+    echo "Error: invalid checker name '$BACKEND'."
+    exit 1
 fi
-JAR_PATH="$RUNTIME_ROOT/lib/tla2tools.jar"
-COMMUNITY_MODULES="$RUNTIME_ROOT/lib/CommunityModules-deps.jar"
-
-if [ ! -f "$JAR_PATH" ]; then
-    echo "Error: tla2tools.jar not found at $JAR_PATH"
+BACKEND_SCRIPT="scripts/tlc/backends/$BACKEND.sh"
+RUNTIME_FILE="$BACKEND_SCRIPT"
+if [ "$BACKEND" = tlc ]; then
+    RUNTIME_FILE=lib/tla2tools.jar
+fi
+if [ ! -f "$RUNTIME_ROOT/$RUNTIME_FILE" ] \
+    && [ -n "${SPECULAR_ROOT:-}" ] \
+    && [ -f "$SPECULAR_ROOT/$RUNTIME_FILE" ]; then
+    RUNTIME_ROOT="$(cd "$SPECULAR_ROOT" && pwd)" || exit 1
+fi
+if [ ! -f "$RUNTIME_ROOT/$BACKEND_SCRIPT" ]; then
+    echo "Error: unknown checker '$BACKEND'."
     exit 1
 fi
 
@@ -158,13 +159,38 @@ elif [ -n "$MANAGED_LIFELINE_FD" ]; then
     exit 2
 fi
 
-# TLC resolves -workers auto once, at JVM startup. Resolve it with the same JVM
-# API for accounting, but continue passing "auto" to TLC itself.
-if [ "$WORKERS" = "auto" ]; then
-    RESOLVED_WORKERS="$(java "$RUNTIME_ROOT/scripts/tlc/PrintAvailableProcessors.java" 2>/dev/null)"
-else
-    RESOLVED_WORKERS="$WORKERS"
-fi
+# Native backends share executable lookup, reservations and worker accounting.
+# Each backend can then append its own arguments to CHECKER_CMD.
+prepare_native() {
+    local bin="$RUNTIME_ROOT/lib/$BACKEND"
+    if [ ! -f "$bin" ] || [ ! -x "$bin" ]; then
+        bin="$(type -P "$BACKEND")" || {
+            echo "Error: $BACKEND not found in $RUNTIME_ROOT/lib or on PATH."
+            return 1
+        }
+    fi
+    if [ "$CDOT_MODE" = true ]; then
+        echo "Error: -A requires the TLC JVM. Use --checker=tlc."
+        return 1
+    fi
+    MEMORY=${MEMORY:-1G}
+    OFFHEAP_MEMORY=${OFFHEAP_MEMORY:-1G}
+    CHECKPOINT_MINUTES=${CHECKPOINT_MINUTES:-0}
+    if [ "$WORKERS" = auto ]; then
+        RESOLVED_WORKERS="$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN)"
+        CHECKER_WORKERS="$RESOLVED_WORKERS"
+    fi
+    CHECKER_CMD=("$bin" "$@")
+}
+
+# The backend may stage files here before the full cleanup trap is installed.
+CONTROL_DIR="$(mktemp -d "${TMPDIR:-/tmp}/specular-tlc-control-XXXXXX")" || exit 1
+trap 'rm -rf "$CONTROL_DIR"' EXIT
+CHECKER_NAME="$BACKEND"
+RESOLVED_WORKERS="$WORKERS"
+CHECKER_WORKERS="$WORKERS"
+source "$RUNTIME_ROOT/$BACKEND_SCRIPT" || exit 1
+prepare_backend || exit 1
 if ! [[ "$RESOLVED_WORKERS" =~ ^[1-9][0-9]*$ ]]; then
     echo "Error: workers (-w) must be 'auto' or a positive integer (resolved: '$RESOLVED_WORKERS')."
     exit 1
@@ -178,14 +204,14 @@ NC='\033[0m'
 
 echo -e "${GREEN}================================${NC}"
 if [ "$SIMULATE_MODE" = true ]; then
-    echo -e "${GREEN}TLC Simulation Mode${NC}"
+    echo -e "${GREEN}$CHECKER_NAME Simulation Mode${NC}"
 else
-    echo -e "${GREEN}TLC Model Checking Mode${NC}"
+    echo -e "${GREEN}$CHECKER_NAME Model Checking Mode${NC}"
 fi
 echo -e "${GREEN}================================${NC}"
 echo "Spec File:       $SPEC_FILE"
 echo "Config File:     $CONFIG_FILE"
-echo "Memory Limit:    $MEMORY"
+echo "Memory request:  $MEMORY"
 echo "Off-heap Memory: $OFFHEAP_MEMORY"
 echo "Workers:         $WORKERS"
 echo "Timeout:         $TIMEOUT_MINUTES minutes"
@@ -218,45 +244,16 @@ fi
 echo "Log File:        $LOG_FILE"
 echo -e "${GREEN}================================${NC}"
 
-# Build TLC command with advanced JVM options
-TLC_CMD=(
-    java
-    -XX:+UseParallelGC
-    -Dtlc2.tool.fp.FPSet.impl=tlc2.tool.fp.OffHeapDiskFPSet
-    "-XX:MaxDirectMemorySize=${OFFHEAP_MEMORY}"
-    "-Xmx${MEMORY}"
-    "-Xms${MEMORY}"
-)
-
-# Add cdot support if enabled
-if [ "$CDOT_MODE" = true ]; then
-    TLC_CMD+=(-Dtlc2.tool.impl.Tool.cdot=true)
-fi
-
-# Add classpath
-CP="$JAR_PATH"
-if [ -f "$COMMUNITY_MODULES" ]; then
-    CP="$COMMUNITY_MODULES:$CP"
-fi
-TLC_CMD+=(-cp "$CP" tlc2.TLC)
-
-# Add config file
-TLC_CMD+=(-config "$CONFIG_FILE")
-
-# Add spec file
-TLC_CMD+=("$SPEC_FILE")
-
-# Add workers
-TLC_CMD+=(-workers "$WORKERS")
+CHECKER_CMD+=(-config "$CONFIG_FILE" "$SPEC_FILE" -workers "$CHECKER_WORKERS")
 
 # Add deadlock check
 if [ "$DEADLOCK_CHECK" = false ]; then
-    TLC_CMD+=(-deadlock)
+    CHECKER_CMD+=(-deadlock)
 fi
 
 # Add continue on error
 if [ "$CONTINUE_ON_ERROR" = true ]; then
-    TLC_CMD+=(-continue)
+    CHECKER_CMD+=(-continue)
 fi
 
 # Mode-specific options
@@ -267,26 +264,26 @@ if [ "$SIMULATE_MODE" = true ]; then
     else
         SIM_OPTS="num=$SIMULATE_NUM"
     fi
-    TLC_CMD+=(-simulate "$SIM_OPTS")
+    CHECKER_CMD+=(-simulate "$SIM_OPTS")
 
     # Simulation depth (optional)
     if [ $SIMULATE_DEPTH -gt 0 ]; then
-        TLC_CMD+=(-depth "$SIMULATE_DEPTH")
+        CHECKER_CMD+=(-depth "$SIMULATE_DEPTH")
     fi
 else
     # Model checking mode
     if [ $CHECKPOINT_MINUTES -gt 0 ]; then
-        TLC_CMD+=(-checkpoint "$CHECKPOINT_MINUTES")
+        CHECKER_CMD+=(-checkpoint "$CHECKPOINT_MINUTES")
     fi
 
     if [ $MAX_DEPTH -gt 0 ]; then
-        TLC_CMD+=(-depth "$MAX_DEPTH")
+        CHECKER_CMD+=(-depth "$MAX_DEPTH")
     fi
 fi
 
-# Resolve the timeout here, but keep Java as the direct lease owner. A separate
-# watchdog below enforces the deadline; wrapping Java in GNU timeout would make
-# timeout's PID the owner and could undercount a surviving Java child if timeout
+# Resolve the timeout here, but keep the checker as the direct lease owner. A separate
+# watchdog below enforces the deadline; wrapping it in GNU timeout would make
+# timeout's PID the owner and could undercount a surviving checker if timeout
 # itself were SIGKILLed.
 TIMEOUT_SECONDS=0
 if [ $TIMEOUT_MINUTES -gt 0 ]; then
@@ -295,7 +292,7 @@ fi
 
 # Add JSON dumptrace
 if [ "$JSON_DUMPTRACE" != "" ]; then
-    TLC_CMD+=(-dumptrace json "$JSON_DUMPTRACE")
+    CHECKER_CMD+=(-dumpTrace json "$JSON_DUMPTRACE")
 fi
 
 
@@ -305,9 +302,8 @@ fi
 # and large hunts would exhaust memory on machines with modest RAM.
 _TLC_TMP_BASE="${TLC_STATE_DIR:-${TMPDIR:-/tmp}}"
 METADIR="$(mktemp -d "${_TLC_TMP_BASE%/}/tlc-states-XXXXXX")"
-TLC_CMD+=(-metadir "$METADIR")
+CHECKER_CMD+=(-metadir "$METADIR")
 
-CONTROL_DIR="$(mktemp -d "${TMPDIR:-/tmp}/specular-tlc-control-XXXXXX")"
 LEASE_FILE="$CONTROL_DIR/lease.json"
 START_FILE="$CONTROL_DIR/start"
 STOP_FILE="$CONTROL_DIR/stop"
@@ -448,13 +444,13 @@ register_owner_with_stop_gate() {
 }
 
 echo -e "${YELLOW}Executing Command:${NC}"
-printf '%q ' "${TLC_CMD[@]}"
+printf '%q ' "${CHECKER_CMD[@]}"
 echo ""
 echo ""
 
 # The resource owner takes a lifetime flock in the shared run state, publishes
-# admission, waits for START, and then execs Java without changing PID. The lock
-# therefore remains held by Java even if this wrapper is SIGKILLed, and remains
+# admission, waits for START, and then execs the checker without changing PID. The lock
+# therefore remains held by the checker even if this wrapper is SIGKILLed, and remains
 # visible to admissions in other PID namespaces.
 "${SPECULAR_PYTHON:-python3}" "$RESOURCE_GUARD" owner \
     --heap "$MEMORY" \
@@ -468,7 +464,7 @@ echo ""
     --stop-file "$STOP_FILE" \
     --parent-pid "$$" \
     --identity-file "$OWNER_IDENTITY" \
-    -- "${TLC_CMD[@]}" > >(tee "$LOG_FILE") 2>&1 &
+    -- "${CHECKER_CMD[@]}" > >(tee "$LOG_FILE") 2>&1 &
 TLC_PID=$!
 
 for _ in {1..600}; do
@@ -670,9 +666,11 @@ echo ""
 echo -e "${GREEN}================================${NC}"
 if [ $EXIT_CODE -eq 0 ]; then
     echo -e "${GREEN}✓ Completed successfully${NC}"
-    if [ "$SIMULATE_MODE" = true ]; then
+    if [ "$CONTINUE_ON_ERROR" = true ]; then
+        echo "Check $LOG_FILE for violations reported under -C."
+    elif [ "$SIMULATE_MODE" = true ] && [ -n "$SIMULATE_FILE" ]; then
         echo -e "${GREEN}Traces generated at: $SIMULATE_FILE*${NC}"
-    else
+    elif [ "$SIMULATE_MODE" = false ]; then
         echo -e "${GREEN}No errors found${NC}"
     fi
 elif [ $EXIT_CODE -eq 124 ]; then
