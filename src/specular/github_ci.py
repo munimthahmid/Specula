@@ -192,6 +192,8 @@ class GitHubCI:
             guidance = pipeline.guidance_path.read_text(errors="replace")
         key = check_key(pipeline, current["guidance"] if guidance is None else guidance)
         if key is None:
+            if pipeline.checker != "tlc" and not pipeline.checker_version:
+                raise CIError(f"cannot identify {pipeline.checker} for automatic CI reuse")
             raise CIError("automatic CI needs an explicit model (--model or a configured model environment variable)")
         return key
 

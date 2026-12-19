@@ -692,6 +692,7 @@ def test_runtime_registration_is_local_and_preserves_budgets(tmp_path: Path) -> 
         "SPECULAR_WORK_DIR": str(tmp_path / "work"),
         "SPECULAR_PHASE": "spec_validation",
         "SPECULAR_TLC_BACKEND": "warpspec",
+        "SPECULAR_TLC_BINARY": "/opt/warpspec",
         "SPECULAR_TLC_MEMORY_LIMIT": "8G",
         "SPECULAR_TLC_WORKER_LIMIT": "4",
         "SPECULAR_PYTHON": "/not/the/tool/python",
@@ -700,6 +701,7 @@ def test_runtime_registration_is_local_and_preserves_budgets(tmp_path: Path) -> 
     tasks.prepare_environment(env, tmp_path / "agent.log", tmp_path)
     saved = json.loads(Path(env["SPECULAR_TLC_TOOL_CONFIG"]).read_text())["mcpServers"]["specular_tlc"]
     assert saved["env"]["SPECULAR_TLC_BACKEND"] == "warpspec"
+    assert saved["env"]["SPECULAR_TLC_BINARY"] == "/opt/warpspec"
     assert saved["env"]["SPECULAR_TLC_MEMORY_LIMIT"] == "8G"
     assert saved["env"]["SPECULAR_TLC_WORKER_LIMIT"] == "4"
     assert saved["env"]["SPECULAR_PYTHON"] == saved["command"] == str(tool / "python")

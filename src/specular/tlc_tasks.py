@@ -120,6 +120,7 @@ def prepare_environment(env: dict[str, str], log: Path, root: Path = ROOT) -> No
             "SPECULAR_WORK_DIR",
             "SPECULAR_STOP_GATE_WORK_DIR",
             "SPECULAR_TLC_BACKEND",
+            "SPECULAR_TLC_BINARY",
             "SPECULAR_TLC_MEMORY_LIMIT",
             "SPECULAR_TLC_WORKER_LIMIT",
             "SPECULAR_TLC_RESOURCE_DIR",

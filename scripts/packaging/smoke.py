@@ -187,6 +187,9 @@ def smoke(home):
     for command in COMMANDS:
         assert command in help_text
         assert "specular " + command in run(APP, command, "--help")
+    for opts in ([], ["--incremental"]):
+        help_line = next(line for line in run(APP, "run", *opts, "--help").splitlines() if "--checker=" in line)
+        assert "warpspec" in help_line and "tlc" in help_line
     state = home / ".specular"
     assert not state.exists()
     for agent in AGENTS:
@@ -195,6 +198,8 @@ def smoke(home):
     latest = (state / "runs/latest").resolve(strict=True)
     assert (latest / "run.json").is_file()
     run(APP, "run", "--dry-run", "--fresh-context", f"--run-id={latest.name}")
+    run(APP, "run", "--dry-run", "--checker=warpspec", "sample")
+    assert json.loads((state / "runs/latest/run.json").read_text())["checker"] == "warpspec"
     run(APP, "run", "--dry-run", "--ci-init", "sample")
     assert (state / "runs/latest/ci-init/inputs").is_dir()
     queue = project / "tasks.queue"

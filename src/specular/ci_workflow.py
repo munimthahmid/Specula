@@ -120,6 +120,7 @@ class CIPipeline(Pipeline):
         self.candidate = False
         self._candidate_given = False
         self.receipt: Path | None = None
+        self._checker_changed = False
 
     def parse_args(self, argv: list[str]) -> int | None:
         ordinary: list[str] = []
@@ -226,6 +227,7 @@ class CIPipeline(Pipeline):
         return {
             **super()._resume_configuration_document(),
             "ci_directory": str(self.ci_dir),
+            "checker_version": self.checker_version,
             "incremental": self.incremental,
             "revision": self.revision,
             "candidate": self.candidate,
@@ -333,6 +335,16 @@ class CIPipeline(Pipeline):
         if self.dry_run:
             return
         assert self.run_dir is not None and self.store is not None and self.ci_dir is not None
+        if self._attached_existing_run:
+            # A resumed check can include work from an older binary. Keep it
+            # resumable but never cache a mixed result, even after a downgrade.
+            saved = resumelib.load_configuration(self.run_dir)
+            self._checker_changed = saved.get("checker_changed") is True
+            if not self._checker_changed and saved.get("checker_version") != self.checker_version:
+                self._checker_changed = True
+                resumelib.save_configuration(self.run_dir, {**saved, "checker_changed": True})
+            if self._checker_changed:
+                print("Checker version changed since the run started. This result will not be reused.")
         record = self.run_dir / "ci-input.json"
         if record.exists():
             self.inputs = read_json(record)
@@ -602,7 +614,7 @@ class CIPipeline(Pipeline):
         publication["verdict"] = verdict
         if self.incremental and self.guidance_text is not None:
             publication["guidance"] = self.guidance_text
-        publication["check_key"] = check_key(self, publication["guidance"])
+        publication["check_key"] = None if self._checker_changed else check_key(self, publication["guidance"])
         current = self.store.publish(self.run_dir, work, publication, advance=False)
         token = current.relative_to(self.store.root).as_posix()
         if not self.candidate:

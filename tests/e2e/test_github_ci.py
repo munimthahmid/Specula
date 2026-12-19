@@ -117,7 +117,7 @@ class GitHubEvents(unittest.TestCase):
             "push", {"ref": "refs/heads/trunk", "after": target or self.fixture.git("rev-parse", "HEAD")}, **kwargs
         )
 
-    def open_pr(self, **kwargs: Any) -> tuple[subprocess.CompletedProcess[str], Path]:
+    def open_pr(self, *options: str, **kwargs: Any) -> tuple[subprocess.CompletedProcess[str], Path]:
         head = self.fixture.git("rev-parse", "feature")
         return self.event(
             "pull_request_target",
@@ -129,6 +129,7 @@ class GitHubEvents(unittest.TestCase):
                     "base": {"ref": "trunk", "sha": self.fixture.git("rev-parse", "trunk")},
                 },
             },
+            *options,
             **kwargs,
         )
 
@@ -408,6 +409,27 @@ class GitHubEvents(unittest.TestCase):
         self.assertEqual(reused.returncode, 0, reused.stdout + reused.stderr)
         self.assertIn("reused candidate result", (replay_reports / "summary.md").read_text())
         self.assertEqual(self.calls(), 2)
+
+    def test_resume_after_checker_upgrade_does_not_cache_mixed_result(self) -> None:
+        binary = self.root / "lib/warpspec"
+        binary.parent.mkdir(exist_ok=True)
+        binary.write_text("#!/bin/sh\necho 'warpspec 0.4.0'\n")
+        binary.chmod(0o755)
+        self.prepare_pr()
+
+        fail = Path(f"{self.fixture.adapter}.fail")
+        fail.touch()
+        self.assertNotEqual(self.open_pr("--checker=warpspec")[0].returncode, 0)
+        run = self.fixture.latest()
+        self.assertEqual(json.loads((run / "run.json").read_text())["checker_version"], "warpspec 0.4.0")
+        fail.unlink()
+        binary.write_text("#!/bin/sh\necho 'warpspec 0.5.0'\n")
+        resumed, _ = self.dispatch_resume(run.name)
+        self.assertEqual(resumed.returncode, 0, resumed.stdout + resumed.stderr)
+        snapshot = json.loads((run / "ci-result.json").read_text())["snapshot"]
+        self.assertIsNone(CIStore(self.ci).snapshot(snapshot)["check_key"])
+        self.assertEqual(self.open_pr("--checker=warpspec")[0].returncode, 0)
+        self.assertEqual(self.calls(), 3)
 
     def test_dispatch_resumes_a_signaled_github_check(self) -> None:
         baseline = (self.ci / "current").resolve()

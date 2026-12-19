@@ -35,6 +35,8 @@ def check_key(pipeline: CIPipeline, guidance: str) -> str | None:
     # and so can a Codex profile file's provider/model.
     if not model or selection.codex_profile is not None:
         return None
+    if pipeline.checker != "tlc" and not pipeline.checker_version:
+        return None
     document = {
         "method": method_digest(),
         "agent": selection.agent,
@@ -44,6 +46,7 @@ def check_key(pipeline: CIPipeline, guidance: str) -> str | None:
         "max_turns": pipeline.max_turns,
         "guidance": guidance,
         "checker": pipeline.checker,
+        "checker_version": pipeline.checker_version,
         "memory": pipeline.tlc_memory_limit or os.environ.get("SPECULAR_TLC_MEMORY_LIMIT") or "auto",
         "workers": pipeline.tlc_worker_limit or os.environ.get("SPECULAR_TLC_WORKER_LIMIT"),
         "environment": os.environ.get("SPECULAR_CI_ENVIRONMENT", ""),

@@ -85,6 +85,7 @@ class RunModelCheckTests(unittest.TestCase):
             "SPECULAR_STOP_GATE_WORK_DIR",
             "SPECULAR_TLC_ADMISSION_STATUS",
             "SPECULAR_TLC_BACKEND",
+            "SPECULAR_TLC_BINARY",
             "SPECULAR_TLC_MEMORY_LIMIT",
             "SPECULAR_TLC_WORKER_LIMIT",
             "SPECULAR_TLC_RESOURCE_DIR",
@@ -179,11 +180,38 @@ class RunModelCheckTests(unittest.TestCase):
         rejected = self.run_wrapper(env, "budget.log", "-m", "4G")
         self.assertEqual(rejected.returncode, 2, rejected.stdout + rejected.stderr)
         self.assertIn("result: rejected", rejected.stdout)
-        for options in (("-A",), ("-C", "-k", "10")):
+        for options in (("-A",), ("-C", "-k", "10"), ("-C", "-S"), ("-C", "-j", "out.json")):
             result = self.run_wrapper(env, "options.log", *options)
             self.assertEqual(result.returncode, 1)
             self.assertIn(options[0], result.stdout)
         self.assertFalse(self.java_log.exists())
+
+    def test_native_checker_uses_installed_runtime_before_path(self) -> None:
+        runtime = self.root / "installed tools"
+        (runtime / "lib").mkdir(parents=True)
+        for directory in ("src", "scripts"):
+            (runtime / directory).symlink_to(self.root / directory)
+        (self.bin / "warpspec").write_text("#!/bin/sh\nexit 99\n")
+        (self.bin / "warpspec").chmod(0o755)
+        shutil.copy2(self.bin / "java", runtime / "lib/warpspec")
+        result = self.run_wrapper(
+            self.env(SPECULAR_ROOT=str(runtime), SPECULAR_TLC_BACKEND="warpspec"), "installed.log"
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.java_log.read_text().splitlines()[0], "tlc")
+
+    def test_preflight_selected_binary_cannot_fall_back_to_another_checker(self) -> None:
+        pinned = self.root / "selected warpspec"
+        shutil.copy2(self.bin / "java", pinned)
+        (self.bin / "warpspec").write_text("#!/bin/sh\nexit 99\n")
+        (self.bin / "warpspec").chmod(0o755)
+        env = self.env(SPECULAR_TLC_BACKEND="warpspec", SPECULAR_TLC_BINARY=str(pinned))
+        result = self.run_wrapper(env, "pinned.log")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        pinned.unlink()
+        missing = self.run_wrapper(env, "missing.log")
+        self.assertEqual(missing.returncode, 1)
+        self.assertIn(str(pinned), missing.stdout)
 
     def test_unknown_backend_fails_before_starting_tlc(self) -> None:
         for name in ("invalid", "../run_model_check"):

@@ -1016,9 +1016,12 @@ class TestParsing(TmpCwd):
         self.assertEqual(p.targets, ["t|g|l|r"])
 
     def test_missing_checker_fails_before_launch(self) -> None:
-        with mock.patch("shutil.which", return_value=None), contextlib.redirect_stderr(io.StringIO()) as err:
-            self.assertEqual(pl.Pipeline().parse_args(["--checker=warpspec"]), 1)
-        self.assertIn("warpspec on PATH", err.getvalue())
+        p = pl.Pipeline()
+        self.assertIsNone(p.parse_args(["--checker=warpspec", "sample"]))
+        with contextlib.ExitStack() as stack, mock.patch("shutil.which", return_value=None):
+            p._runtime_stack = stack
+            with self.assertRaisesRegex(SystemExit, "warpspec on PATH"):
+                p._check_runtime()
 
     def test_invalid_checker_is_rejected_at_parse(self) -> None:
         for value in ("", "unknown"):
@@ -4126,6 +4129,23 @@ class TestRunLauncherExitCodes(TmpCwd):
                 self.assertIsNone(p.parse_args(["--dry-run", *flags]))
                 p._run_launcher("fake.sh", [])
                 self.assertEqual(captured.read_text().strip(), expected)
+
+    def test_phase_keeps_checker_resolved_before_chdir(self) -> None:
+        captured = self.tmp / "selected"
+        binary = self.tmp / "bin/warpspec"
+        binary.parent.mkdir()
+        binary.write_text("#!/bin/sh\necho 'warpspec 0.4.0'\n")
+        binary.chmod(0o755)
+        p = self._pipeline(f'echo "$SPECULAR_TLC_BINARY" > "{captured}"\n')
+        with mock.patch.dict(os.environ, {"PATH": f"bin:{os.environ['PATH']}", "SPECULAR_TLC_BINARY": "/stale"}):
+            self.assertIsNone(p.parse_args(["--checker=warpspec", "sample"]))
+            p.runtime_requirements()
+            work = self.tmp / "spec"
+            work.mkdir()
+            os.chdir(work)
+            self.assertEqual(p.checker_version, "warpspec 0.4.0")
+            p._run_launcher("fake.sh", [])
+        self.assertEqual(captured.read_text().strip(), str(binary))
 
     def test_phase_receives_explicit_tlc_resource_limits(self) -> None:
         captured = self.tmp / "resources"

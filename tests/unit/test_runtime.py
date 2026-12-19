@@ -421,6 +421,45 @@ def test_analysis_only_skips_model_tools(tools: runtime.Runtime) -> None:
         inspect.assert_not_called()
 
 
+def test_native_checker_version_and_ci_identity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from specular.ci_identity import check_key
+    from specular.ci_workflow import CIPipeline
+
+    root = tmp_path / "specular_cli/_runtime"
+    root.mkdir(parents=True)
+    monkeypatch.setattr(runtime, "ROOT", root)
+    monkeypatch.setenv("SPECULAR_HOME", str(tmp_path / "tools"))
+    monkeypatch.setenv("PATH", str(tmp_path))
+    binary = layout.runtime_root(root) / "lib/warpspec"
+    binary.parent.mkdir(parents=True)
+    binary.write_text('#!/bin/sh\n[ "$1" = --version ] && echo "warpspec 0.4.0"\n')
+    binary.chmod(0o755)
+    fallback = tmp_path / "warpspec"
+    fallback.write_text("#!/bin/sh\necho 'warpspec 0.3.0'\n")
+    fallback.chmod(0o755)
+
+    def pipeline() -> CIPipeline:
+        p = CIPipeline()
+        opts = ["--incremental", f"--ci-dir={tmp_path}", "--checker=warpspec", "--model=test"]
+        assert p.parse_args(opts) is None
+        return p
+
+    p = pipeline()
+    p.run_dir = tmp_path
+    p._write_run_meta()
+    meta = json.loads((tmp_path / "run.json").read_text())
+    assert meta["checker_version"] == "warpspec 0.4.0"
+    original = check_key(p, "")
+    assert original
+    binary.unlink()
+    assert check_key(pipeline(), "") != original
+    assert pipeline().checker_version == "warpspec 0.3.0"
+    fallback.write_text("#!/bin/sh\nexit 1\n")
+    assert pipeline().checker_version == "sha256:" + runtime.digest(fallback)
+    with patch.object(runtime, "digest", side_effect=OSError):
+        assert check_key(pipeline(), "") is None
+
+
 def test_rejected_preflight_does_not_create_run(tmp_path: Path) -> None:
     p = Pipeline()
     assert p.parse_args(["--run-id=untouched", "example"]) is None

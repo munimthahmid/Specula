@@ -120,13 +120,10 @@ if ! [[ "$BACKEND" =~ ^[a-z][a-z0-9_-]*$ ]]; then
     exit 1
 fi
 BACKEND_SCRIPT="scripts/tlc/backends/$BACKEND.sh"
-RUNTIME_FILE="$BACKEND_SCRIPT"
-if [ "$BACKEND" = tlc ]; then
-    RUNTIME_FILE=lib/tla2tools.jar
-fi
-if [ ! -f "$RUNTIME_ROOT/$RUNTIME_FILE" ] \
-    && [ -n "${SPECULAR_ROOT:-}" ] \
-    && [ -f "$SPECULAR_ROOT/$RUNTIME_FILE" ]; then
+# An installed runtime links its scripts to the bundle but has its own lib/.
+# A relocated wrapper can also have no sibling scripts at all.
+if [ -n "${SPECULAR_ROOT:-}" ] && [ -f "$SPECULAR_ROOT/$BACKEND_SCRIPT" ] \
+    && { [ ! -f "$RUNTIME_ROOT/$BACKEND_SCRIPT" ] || [ "$SPECULAR_ROOT/$BACKEND_SCRIPT" -ef "$RUNTIME_ROOT/$BACKEND_SCRIPT" ]; }; then
     RUNTIME_ROOT="$(cd "$SPECULAR_ROOT" && pwd)" || exit 1
 fi
 if [ ! -f "$RUNTIME_ROOT/$BACKEND_SCRIPT" ]; then
@@ -163,7 +160,13 @@ fi
 # Each backend can then append its own arguments to CHECKER_CMD.
 prepare_native() {
     local bin="$RUNTIME_ROOT/lib/$BACKEND"
-    if [ ! -f "$bin" ] || [ ! -x "$bin" ]; then
+    if [ -n "${SPECULAR_TLC_BINARY:-}" ]; then
+        bin="$SPECULAR_TLC_BINARY"
+        if [[ "$bin" != /* ]] || [ ! -f "$bin" ] || [ ! -x "$bin" ]; then
+            echo "Error: cannot run the selected $BACKEND executable at $bin."
+            return 1
+        fi
+    elif [ ! -f "$bin" ] || [ ! -x "$bin" ]; then
         bin="$(type -P "$BACKEND")" || {
             echo "Error: $BACKEND not found in $RUNTIME_ROOT/lib or on PATH."
             return 1

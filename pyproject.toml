@@ -56,6 +56,7 @@ include = [
     "/scripts/launch/sandbox/README.md",
     "/scripts/launch/sandbox/sandbox.default.json",
     "/scripts/tlc/*.sh",
+    "/scripts/tlc/backends/*.sh",
     "/scripts/tlc/*.py",
     "/scripts/tlc/PrintAvailableProcessors.java",
     "/skills/**/*.md",

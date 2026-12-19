@@ -8,7 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
-- Use `specular run --checker=warpspec` to run model checks and simulations with [WarpSpec](docs/Usage.md#warpspec). TLC remains the default.
+- Use `specular run --checker=warpspec` for experimental [WarpSpec](docs/Usage.md#warpspec) model checking and simulation. TLC remains the default.
 
 ## [1.7.1] - 2026-12-19
 

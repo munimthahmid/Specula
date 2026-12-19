@@ -411,7 +411,7 @@ The budget covers TLC heap and direct memory only, so leave headroom for the OS 
 
 ### WarpSpec
 
-TLC is the default. To use [WarpSpec](https://github.com/praveenperera/warpspec) for model checking and simulation, install the native `warpspec` executable in `lib/` or on `PATH` (tested with 0.4.0).
+TLC is the default. [WarpSpec](https://github.com/praveenperera/warpspec) is an experimental backend for model checking and simulation (tested with 0.4.0). Put the `warpspec` executable on `PATH` or in `lib/` under the [tool directory](#tool-and-data-directories) shown by `specular setup --check`. A checkout uses its own `lib/`. Specular checks `lib/` first.
 
 ```bash
 specular run mysys --artifact=/path/to/repo --checker=warpspec
@@ -419,7 +419,11 @@ specular run mysys --artifact=/path/to/repo --checker=warpspec
 
 The run uses `warpspec tlc` for model checks, including those launched through the TLC task tools. Resuming a run keeps its checker. Start a new run to switch checkers. Implementation trace validation still uses TLC. If WarpSpec is missing or rejects a check, Specular reports the error without switching engines.
 
-For WarpSpec, `-m` and `-M` reserve their sum against the shared budget (1G each by default). They do not cap native memory use. Increase the reservation for larger models before running checks concurrently. Checkpoints default to off. WarpSpec cannot combine `-C` with checkpointing or simulation. The `-A` flag requires TLC. With `-C`, check the log for violations even if the process exits successfully. Omit `-C` when requesting a JSON counterexample with `-j`.
+`run.json` records the checker and its initial version. If the checker version changes before a CI run resumes, the run can finish but CI will not reuse the result.
+
+For WarpSpec, `-m` and `-M` reserve their sum against the shared budget (1G each by default). They do not cap native memory use. Increase the reservation for larger models before running checks concurrently. Checkpoints default to off. The `-A` flag requires TLC.
+
+With `-C`, inspect the log even after a successful exit. WarpSpec can report one representative trace for many violations of the same invariant. Omit `-C` when requesting a JSON counterexample (`-j`), simulation (`-S`), or checkpointing.
 
 ## Resuming a Run
 

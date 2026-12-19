@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import zipfile
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -475,6 +476,46 @@ def check_agents(agents: set[str]) -> None:
         raise ValueError(
             f"Cannot find {', '.join(missing)} on PATH. Install the selected agent or choose another agent."
         )
+
+
+def native_checker(name: str) -> Path:
+    """Match the runner's search order in a checkout or installed runtime."""
+    bundled = layout.runtime_root(ROOT) / "lib" / name
+    binary = shutil.which(str(bundled)) or shutil.which(name)
+    if not binary:
+        raise ValueError(f"--checker={name} requires {name} on PATH or at {bundled}")
+    return Path(binary).absolute()
+
+
+def checker_version(binary: Path | None) -> str | None:
+    """Read the selected build once per run. Metadata must not block a check."""
+    if binary is None:
+        try:
+            with zipfile.ZipFile(layout.runtime_root(ROOT) / "lib" / jars.TLC) as jar:
+                manifest = jar.read("META-INF/MANIFEST.MF").decode(errors="replace")
+            fields = dict(line.split(": ", 1) for line in manifest.splitlines() if ": " in line)
+            return fields.get("X-Git-Revision") or fields.get("Implementation-Version")
+        except (OSError, KeyError, zipfile.BadZipFile):
+            return None
+    try:
+        output = subprocess.check_output(
+            [str(binary), "--version"],
+            cwd=ROOT,
+            stdin=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            errors="replace",
+            timeout=5,
+        )
+        if output.strip():
+            return output.strip().partition("\n")[0][:200]
+    except ERRORS:
+        pass
+    # A backend without --version must not share a CI identity with every other build.
+    try:
+        return "sha256:" + digest(binary)
+    except OSError:
+        return None
 
 
 def preflight(stack: contextlib.ExitStack, phases: set[str], agents: set[str], *, interactive: bool = True) -> None:

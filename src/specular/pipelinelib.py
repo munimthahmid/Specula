@@ -22,7 +22,6 @@ import math
 import os
 import re
 import secrets
-import shutil
 import signal
 import stat
 import subprocess
@@ -31,6 +30,7 @@ import time
 import traceback
 from collections.abc import Callable, Iterator
 from datetime import datetime
+from functools import cached_property
 from pathlib import Path
 from typing import Any
 
@@ -458,6 +458,7 @@ class Pipeline:
         # Attach notes logged inside pipeline.log (e.g. restored prompt toggles).
         self.resume_notices: list[str] = []
         self.checker = "tlc"
+        self._checker_binary: Path | None = None
         self._checker_given = False
         self.agent = "claude-code"
         self._agent_given = False
@@ -770,9 +771,6 @@ class Pipeline:
             return 1
         if self.keep_original and not self.isolate:
             print("ERROR: --keep-original conflicts with --no-isolate", file=sys.stderr)
-            return 1
-        if error := self._checker_error():
-            print(f"ERROR: {error}", file=sys.stderr)
             return 1
 
         memory_limit = self.tlc_memory_limit
@@ -1192,13 +1190,17 @@ class Pipeline:
             for route, (phase, fallback) in self._route_specs().items()
         }
 
-    def _checker_error(self) -> str | None:
-        if self.dry_run or self.checker == "tlc":
+    @cached_property
+    def checker_version(self) -> str | None:
+        if self.dry_run:
             return None
-        bundled = SPECULAR_ROOT / "lib" / self.checker
-        if not shutil.which(str(bundled)) and not shutil.which(self.checker):
-            return f"--checker={self.checker} requires {self.checker} on PATH or at {bundled}"
-        return None
+        # GitHub CI computes the cache key before the execution preflight.
+        return runtime.checker_version(self._resolve_checker())
+
+    def _resolve_checker(self) -> Path | None:
+        if self.checker != "tlc" and self._checker_binary is None and not self.dry_run:
+            self._checker_binary = runtime.native_checker(self.checker)
+        return self._checker_binary
 
     def _resume_configuration_document(self) -> dict[str, Any]:
         default = self._resumable_selection(self._agent_selection())
@@ -1303,8 +1305,6 @@ class Pipeline:
         if self._checker_given and self.checker != stored_checker:
             raise resumelib.ResumeError(f"this run uses --checker={stored_checker}; start a new run to change it")
         self.checker = stored_checker
-        if error := self._checker_error():
-            raise resumelib.ResumeError(error)
         self._restore_orchestration(raw)
         self._restore_prompt_toggles(raw, allow_overrides=allow_overrides)
         stored_ci_init = raw.get("ci_init", False)
@@ -1718,6 +1718,11 @@ class Pipeline:
         return None, exit_code
 
     def runtime_requirements(self) -> tuple[set[str], set[str]]:
+        # Resolve before any launcher changes directory, including batch and CI preflight.
+        try:
+            self._resolve_checker()
+        except ValueError as exc:
+            raise SystemExit(f"ERROR: {exc}") from exc
         skipped = {
             "analyze": self.skip_analysis,
             "specgen": self.skip_specgen,
@@ -2112,6 +2117,7 @@ class Pipeline:
             "targets": self.targets,
             "agent": default_selection.agent,
             "checker": self.checker,
+            "checker_version": self.checker_version,
             "model": model,
             "effort": effort,
             **(
@@ -3595,6 +3601,9 @@ class Pipeline:
 
     def _run_launcher(self, script: str, args: list[str]) -> None:
         env = os.environ.copy()
+        env.pop("SPECULAR_TLC_BINARY", None)
+        if self._checker_binary is not None:
+            env["SPECULAR_TLC_BINARY"] = str(self._checker_binary)
         for key in (RESOURCE_INVOCATION_ENV, RESOURCE_ROOT_ENV, RESOURCE_PHASE_ENV):
             env.pop(key, None)
         if self.keep_original:
