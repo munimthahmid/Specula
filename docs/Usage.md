@@ -409,6 +409,20 @@ specular run --tlc-memory-limit=64G ...
 
 The budget covers TLC heap and direct memory only, so leave headroom for the OS and other JVM memory. For an individual phase or an interactive agent session, use `SPECULAR_TLC_MEMORY_LIMIT=64G`. TLC workers are not limited by default; `--tlc-worker-limit=N` sets a total for the run.
 
+### Apalache
+
+[Apalache](https://apalache-mc.org/docs/apalache/running.html) uses a solver to check executions up to a fixed number of steps. Install the [distribution](https://github.com/apalache-mc/apalache/releases) and put its `bin/` directory on `PATH` (tested with 0.63.0 and Java 21). The spec must pass Apalache’s [type checker](https://apalache-mc.org/docs/apalache/typechecker-snowcat.html).
+
+```bash
+specular run mysys --artifact=/path/to/repo --checker=apalache-mc
+```
+
+Each model check uses `apalache-mc check` with the selected TLC configuration. The default bound is 10 steps. To change it, pass `-d N` with a positive integer to the model checking tool or `scripts/tlc/run_model_check.sh`. A successful check covers only that bound. Exit 12 means Apalache found a counterexample. The log lists the output directory under `<log>.apalache/`, including [ITF traces](https://apalache-mc.org/docs/adr/015adr-trace.html) on violations.
+
+Use `-w auto` or `-w 1` for one solver and `-D` to check deadlocks. The `-m` heap limit and `-M` off-heap reservation default to 1 GiB each. Solver memory can exceed the reservation. Simulation, checkpoints, continuation, action composition and TLC JSON output are unsupported.
+
+Specular disables local `.apalache.json` overrides and rejects TLC configurations with `CONSTRAINT`, `ACTION_CONSTRAINT`, `SYMMETRY`, `VIEW`, `ALIAS` or `POSTCONDITION` because Apalache 0.63 ignores these directives. Use TLC when a check depends on them. Implementation trace validation still uses TLC.
+
 ### WarpSpec
 
 TLC is the default. [WarpSpec](https://github.com/praveenperera/warpspec) is an experimental backend for model checking and simulation (tested with 0.4.0). Put the `warpspec` executable on `PATH` or in `lib/` under the [tool directory](#tool-and-data-directories) shown by `specular setup --check`. A checkout uses its own `lib/`. Specular checks `lib/` first.

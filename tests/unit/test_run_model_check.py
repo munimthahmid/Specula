@@ -141,6 +141,65 @@ class RunModelCheckTests(unittest.TestCase):
             pass_fds=(int(env["SPECULAR_TLC_TOOL_LIFELINE_FD"]),) if "SPECULAR_TLC_TOOL_LIFELINE_FD" in env else (),
         )
 
+    def test_apalache_uses_bounded_checks_and_native_output(self) -> None:
+        self.config.write_text('(* VIEW\nCONSTRAINT *)\nCONSTANT S = "SYMMETRY"\nSPECIFICATION Spec \\* ALIAS\n')
+        (self.bin / "java").rename(self.bin / "apalache-mc")
+        env = self.env(SPECULAR_TLC_BACKEND="apalache-mc", SPECULAR_TLC_WORKER_LIMIT="1")
+        result = self.run_wrapper(env, "symbolic check.log", "-d", "7", "-D")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("No error found within 7 steps (bounded check)", result.stdout)
+        self.assertNotIn("No errors found", result.stdout)
+        argv = self.java_log.read_text().splitlines()
+        self.assertEqual(argv[0], "check")
+        self.assertIn(f"--config={self.config}", argv)
+        self.assertIn("--length=7", argv)
+        self.assertIn("--no-deadlock=false", argv)
+        self.assertIn(f"--out-dir={self.work / 'symbolic check.log.apalache'}", argv)
+        self.assertEqual(argv[-1], str(self.spec))
+        self.assertFalse({"-workers", "-config", "-metadir", "-depth", "-checkpoint"} & set(argv))
+        self.assertFalse(list(self.tmp.iterdir()))
+
+        env["FAKE_JAVA_EXIT"] = "12"
+        result = self.run_wrapper(env, "counterexample.log", "-w", "1")
+        self.assertEqual(result.returncode, 12)
+        self.assertIn("Apalache found a counterexample", result.stdout)
+        self.assertNotIn("TLC replay:", result.stdout)
+        argv = self.java_log.read_text().splitlines()
+        self.assertIn("--length=10", argv)
+        self.assertIn("--no-deadlock=true", argv)
+
+    def test_apalache_rejects_unsupported_tlc_options_before_launch(self) -> None:
+        (self.bin / "apalache-mc").symlink_to(self.bin / "java")
+        env = self.env(SPECULAR_TLC_BACKEND="apalache-mc")
+        for options in (
+            ("-S",),
+            ("-n", "1"),
+            ("-f", "traces"),
+            ("-p", "50"),
+            ("-C",),
+            ("-A",),
+            ("-j", "trace.json"),
+            ("-k", "1"),
+            ("-w", "2"),
+            ("-d", "0"),
+        ):
+            with self.subTest(options=options):
+                result = self.run_wrapper(env, "invalid.log", *options)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(options[0], result.stdout)
+                self.assertFalse(self.java_log.exists())
+
+    def test_apalache_rejects_ignored_configuration_directives(self) -> None:
+        (self.bin / "apalache-mc").symlink_to(self.bin / "java")
+        env = self.env(SPECULAR_TLC_BACKEND="apalache-mc")
+        for directive in ("CONSTRAINT", "ACTION_CONSTRAINTS", "VIEW", "SYMMETRY", "ALIAS", "POSTCONDITION"):
+            with self.subTest(directive=directive):
+                self.config.write_text(f"SPECIFICATION Spec {directive} Limit\n")
+                result = self.run_wrapper(env, "invalid.log")
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(f"Apalache ignores {directive}", result.stderr)
+                self.assertFalse(self.java_log.exists())
+
     def test_warpspec_uses_tlc_flags_without_java(self) -> None:
         (self.root / "lib/tla2tools.jar").unlink()
         (self.bin / "java").rename(self.bin / "warpspec")

@@ -10,15 +10,15 @@ MEMORY=""
 OFFHEAP_MEMORY=""
 WORKERS="auto"
 TIMEOUT_MINUTES=180
-MAX_DEPTH=0
+MAX_DEPTH=""
 CHECKPOINT_MINUTES=""
 LOG_FILE=""
 SPEC_FILE=""
 CONFIG_FILE=""
 SIMULATE_MODE=false
-SIMULATE_NUM=1
+SIMULATE_NUM=""
 SIMULATE_FILE=""
-SIMULATE_DEPTH=0
+SIMULATE_DEPTH=""
 DEADLOCK_CHECK=false
 CONTINUE_ON_ERROR=false
 CDOT_MODE=false
@@ -47,7 +47,7 @@ usage() {
     echo "  SPECULAR_TLC_WORKER_LIMIT=NUM   Optional aggregate worker bound"
     echo ""
     echo "Model Checking Options:"
-    echo "  -d NUM     Max depth (default: 0, no limit)"
+    echo "  -d NUM     Max depth (Apalache: positive bound, default 10; otherwise 0, no limit)"
     echo "  -k MIN     Checkpoint interval (TLC: 10, native: 0)"
     echo "  -D         Enable deadlock checking"
     echo "  -C         Continue after finding errors (find all violations)"
@@ -190,6 +190,9 @@ prepare_native() {
 CONTROL_DIR="$(mktemp -d "${TMPDIR:-/tmp}/specular-tlc-control-XXXXXX")" || exit 1
 trap 'rm -rf "$CONTROL_DIR"' EXIT
 CHECKER_NAME="$BACKEND"
+USE_TLC_FLAGS=true
+SUCCESS_MESSAGE="No errors found"
+VIOLATION_MESSAGE="Invariant violation found!"
 RESOLVED_WORKERS="$WORKERS"
 CHECKER_WORKERS="$WORKERS"
 source "$RUNTIME_ROOT/$BACKEND_SCRIPT" || exit 1
@@ -198,6 +201,10 @@ if ! [[ "$RESOLVED_WORKERS" =~ ^[1-9][0-9]*$ ]]; then
     echo "Error: workers (-w) must be 'auto' or a positive integer (resolved: '$RESOLVED_WORKERS')."
     exit 1
 fi
+
+MAX_DEPTH=${MAX_DEPTH:-0}
+SIMULATE_NUM=${SIMULATE_NUM:-1}
+SIMULATE_DEPTH=${SIMULATE_DEPTH:-0}
 
 # Colors
 GREEN='\033[0;32m'
@@ -247,40 +254,42 @@ fi
 echo "Log File:        $LOG_FILE"
 echo -e "${GREEN}================================${NC}"
 
-CHECKER_CMD+=(-config "$CONFIG_FILE" "$SPEC_FILE" -workers "$CHECKER_WORKERS")
+if [ "$USE_TLC_FLAGS" = true ]; then
+    CHECKER_CMD+=(-config "$CONFIG_FILE" "$SPEC_FILE" -workers "$CHECKER_WORKERS")
 
-# Add deadlock check
-if [ "$DEADLOCK_CHECK" = false ]; then
-    CHECKER_CMD+=(-deadlock)
-fi
+    # Add deadlock check
+    if [ "$DEADLOCK_CHECK" = false ]; then
+        CHECKER_CMD+=(-deadlock)
+    fi
 
-# Add continue on error
-if [ "$CONTINUE_ON_ERROR" = true ]; then
-    CHECKER_CMD+=(-continue)
-fi
+    # Add continue on error
+    if [ "$CONTINUE_ON_ERROR" = true ]; then
+        CHECKER_CMD+=(-continue)
+    fi
 
-# Mode-specific options
-if [ "$SIMULATE_MODE" = true ]; then
-    # Simulation mode
-    if [ -n "$SIMULATE_FILE" ]; then
-        SIM_OPTS="num=$SIMULATE_NUM,file=$SIMULATE_FILE"
+    # Mode-specific options
+    if [ "$SIMULATE_MODE" = true ]; then
+        # Simulation mode
+        if [ -n "$SIMULATE_FILE" ]; then
+            SIM_OPTS="num=$SIMULATE_NUM,file=$SIMULATE_FILE"
+        else
+            SIM_OPTS="num=$SIMULATE_NUM"
+        fi
+        CHECKER_CMD+=(-simulate "$SIM_OPTS")
+
+        # Simulation depth (optional)
+        if [ $SIMULATE_DEPTH -gt 0 ]; then
+            CHECKER_CMD+=(-depth "$SIMULATE_DEPTH")
+        fi
     else
-        SIM_OPTS="num=$SIMULATE_NUM"
-    fi
-    CHECKER_CMD+=(-simulate "$SIM_OPTS")
+        # Model checking mode
+        if [ $CHECKPOINT_MINUTES -gt 0 ]; then
+            CHECKER_CMD+=(-checkpoint "$CHECKPOINT_MINUTES")
+        fi
 
-    # Simulation depth (optional)
-    if [ $SIMULATE_DEPTH -gt 0 ]; then
-        CHECKER_CMD+=(-depth "$SIMULATE_DEPTH")
-    fi
-else
-    # Model checking mode
-    if [ $CHECKPOINT_MINUTES -gt 0 ]; then
-        CHECKER_CMD+=(-checkpoint "$CHECKPOINT_MINUTES")
-    fi
-
-    if [ $MAX_DEPTH -gt 0 ]; then
-        CHECKER_CMD+=(-depth "$MAX_DEPTH")
+        if [ $MAX_DEPTH -gt 0 ]; then
+            CHECKER_CMD+=(-depth "$MAX_DEPTH")
+        fi
     fi
 fi
 
@@ -298,14 +307,16 @@ if [ "$JSON_DUMPTRACE" != "" ]; then
     CHECKER_CMD+=(-dumpTrace json "$JSON_DUMPTRACE")
 fi
 
-
-# TLC spills its state graph (often many GB) into the -metadir. Default to the
-# system temp dir, honoring $TMPDIR; set $TLC_STATE_DIR to redirect onto a larger
-# or faster volume. We deliberately do NOT default to /dev/shm: it is RAM-backed
-# and large hunts would exhaust memory on machines with modest RAM.
-_TLC_TMP_BASE="${TLC_STATE_DIR:-${TMPDIR:-/tmp}}"
-METADIR="$(mktemp -d "${_TLC_TMP_BASE%/}/tlc-states-XXXXXX")"
-CHECKER_CMD+=(-metadir "$METADIR")
+METADIR=""
+if [ "$USE_TLC_FLAGS" = true ]; then
+    # TLC spills its state graph (often many GB) into the -metadir. Default to the
+    # system temp dir, honoring $TMPDIR; set $TLC_STATE_DIR to redirect onto a larger
+    # or faster volume. We deliberately do NOT default to /dev/shm: it is RAM-backed
+    # and large hunts would exhaust memory on machines with modest RAM.
+    _TLC_TMP_BASE="${TLC_STATE_DIR:-${TMPDIR:-/tmp}}"
+    METADIR="$(mktemp -d "${_TLC_TMP_BASE%/}/tlc-states-XXXXXX")"
+    CHECKER_CMD+=(-metadir "$METADIR")
+fi
 
 LEASE_FILE="$CONTROL_DIR/lease.json"
 START_FILE="$CONTROL_DIR/start"
@@ -674,12 +685,12 @@ if [ $EXIT_CODE -eq 0 ]; then
     elif [ "$SIMULATE_MODE" = true ] && [ -n "$SIMULATE_FILE" ]; then
         echo -e "${GREEN}Traces generated at: $SIMULATE_FILE*${NC}"
     elif [ "$SIMULATE_MODE" = false ]; then
-        echo -e "${GREEN}No errors found${NC}"
+        echo -e "${GREEN}$SUCCESS_MESSAGE${NC}"
     fi
 elif [ $EXIT_CODE -eq 124 ]; then
     echo -e "${YELLOW}⚠ Timed out${NC}"
 elif [ $EXIT_CODE -eq 12 ]; then
-    echo -e "${YELLOW}⚠ Invariant violation found!${NC}"
+    echo -e "${YELLOW}⚠ $VIOLATION_MESSAGE${NC}"
     echo -e "${YELLOW}Please check log: $LOG_FILE${NC}"
 else
     echo -e "${YELLOW}⚠ Exited abnormally (exit code: $EXIT_CODE)${NC}"
