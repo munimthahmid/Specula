@@ -425,6 +425,14 @@ For WarpSpec, `-m` and `-M` reserve their sum against the shared budget (1G each
 
 With `-C`, inspect the log even after a successful exit. WarpSpec can report one representative trace for many violations of the same invariant. Omit `-C` when requesting a JSON counterexample (`-j`), simulation (`-S`), or checkpointing.
 
+### Checking counterexamples with TLC
+
+When another checker reports an invariant violation (exit 12), Specular asks TLC to reproduce the same invariant violation and sequence of states using the original spec and configuration. Successful replays are silent. If TLC finds a different path or cannot finish the check, the log shows `TLC replay: unconfirmed` and `wait_tlc` returns a `replay_warning`. The original exit code stays 12.
+
+The shared runner reads TLC-style printed states by default. Backends can set `REPLAY_FORMAT=json` to request a JSON trace like WarpSpec does, or `REPLAY_FORMAT=none` for unsupported formats. JSON traces go to `<log>.trace.json` unless you specify a path with `-j`. For printed traces, Specular uses a temporary module to preserve values such as sets and functions at each step. The original spec and configuration stay unchanged. For JSON traces, TLC may explore other paths because JSON loses some TLA+ type information.
+
+Replay uses one worker, a 256 MiB heap and 128 MiB of direct memory. It has up to 60 seconds within the remaining check budget. It skips TLC itself, clean runs, `-C` (multiple violations), deadlocks and liveness errors.
+
 ## Resuming a Run
 
 Use a stable ID when a run may need to be resumed:

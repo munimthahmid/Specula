@@ -23,6 +23,16 @@ DEADLOCK_CHECK=false
 CONTINUE_ON_ERROR=false
 CDOT_MODE=false
 JSON_DUMPTRACE=""
+REPLAY_FORMAT=tlc-log
+REPLAY_INPUT=""
+
+# Internal invocation by replay.py. A constrained run is never a clean check.
+if [ "${1:-}" = --replay ]; then
+    [ "$#" -ge 3 ] && [ -s "$2" ] && [[ "$3" =~ ^[1-9][0-9]*$ ]] || exit 2
+    REPLAY_INPUT="$2"
+    REPLAY_SECONDS="$3"
+    shift 3
+fi
 
 # Help function
 usage() {
@@ -38,7 +48,7 @@ usage() {
     echo "  -w NUM     Workers (default: auto)"
     echo "  -t MIN     Timeout in minutes (default: 180)"
     echo "  -o FILE    Output log file (default: generated timestamp)"
-    echo "  -j FILE    Enable JSON trace dump format"
+    echo "  -j FILE    Save a JSON trace"
     echo "  -h         Show this help"
     echo ""
     echo "Run Resource Budget:"
@@ -194,6 +204,10 @@ RESOLVED_WORKERS="$WORKERS"
 CHECKER_WORKERS="$WORKERS"
 source "$RUNTIME_ROOT/$BACKEND_SCRIPT" || exit 1
 prepare_backend || exit 1
+if [ -n "$REPLAY_INPUT" ]; then
+    [ "$BACKEND" = tlc ] || exit 2
+    CHECKER_CMD+=(-noGenerateSpecTE -loadTrace json "$REPLAY_INPUT")
+fi
 if ! [[ "$RESOLVED_WORKERS" =~ ^[1-9][0-9]*$ ]]; then
     echo "Error: workers (-w) must be 'auto' or a positive integer (resolved: '$RESOLVED_WORKERS')."
     exit 1
@@ -289,11 +303,18 @@ fi
 # timeout's PID the owner and could undercount a surviving checker if timeout
 # itself were SIGKILLed.
 TIMEOUT_SECONDS=0
-if [ $TIMEOUT_MINUTES -gt 0 ]; then
+if [ -n "$REPLAY_INPUT" ]; then
+    TIMEOUT_SECONDS="$REPLAY_SECONDS"
+elif [ $TIMEOUT_MINUTES -gt 0 ]; then
     TIMEOUT_SECONDS=$((TIMEOUT_MINUTES * 60))
 fi
 
-# Add JSON dumptrace
+# -C can report several violations in one log with no corresponding trace.
+if [ "$BACKEND" = tlc ] || [ "$CONTINUE_ON_ERROR" = true ]; then
+    REPLAY_FORMAT=none
+elif [ "$REPLAY_FORMAT" = json ]; then
+    JSON_DUMPTRACE=${JSON_DUMPTRACE:-"$LOG_FILE.trace.json"}
+fi
 if [ "$JSON_DUMPTRACE" != "" ]; then
     CHECKER_CMD+=(-dumpTrace json "$JSON_DUMPTRACE")
 fi
@@ -519,6 +540,7 @@ if [ "$ADMISSION_RESULT" != "admitted" ]; then
     exit "$ADMISSION_RC"
 fi
 
+CHECK_STARTED=$SECONDS
 if [ "$TIMEOUT_SECONDS" -gt 0 ]; then
     "${SPECULAR_PYTHON:-python3}" "$RESOURCE_GUARD" watchdog \
         --pid "$TLC_PID" \
@@ -579,7 +601,10 @@ if [ -n "$MANAGED_WORKER_LOCK" ]; then
         publish_admission rejected "" "$LIFELINE_ERROR" || true
         exit 2
     fi
-    eval "exec $MANAGED_LIFELINE_FD<&-"
+    # Replay needs the same worker lifeline for its own resource owner.
+    if [ "$REPLAY_FORMAT" = none ]; then
+        eval "exec $MANAGED_LIFELINE_FD<&-"
+    fi
 fi
 
 # The long-lived wrapper owns this registration instead of relying on the
@@ -664,6 +689,27 @@ elif [ "$WATCHDOG_TIMED_OUT" = true ]; then
 fi
 # Drain the process-substitution tee before printing the final status.
 wait 2>/dev/null || true
+
+if [ -n "$REPLAY_INPUT" ]; then
+    exit "$EXIT_CODE"
+fi
+
+# Keep the original checker result, even if TLC cannot reproduce it.
+if [ "$REPLAY_FORMAT" != none ] && [ "$EXIT_CODE" -eq 12 ]; then
+    "${SPECULAR_PYTHON:-python3}" "$RESOURCE_GUARD" release --lease-file "$LEASE_FILE"
+    remaining=60
+    if [ "$TIMEOUT_SECONDS" -gt 0 ]; then
+        remaining=$((TIMEOUT_SECONDS - SECONDS + CHECK_STARTED))
+    fi
+    verdict=$("${SPECULAR_PYTHON:-python3}" "$RUNTIME_ROOT/scripts/tlc/replay.py" "$SPEC_FILE" "$CONFIG_FILE" \
+        "$LOG_FILE" "$JSON_DUMPTRACE" "$CONTROL_DIR" "$remaining") || verdict="TLC replay: unconfirmed (replay failed)"
+    if [ -n "$verdict" ]; then
+        echo "$verdict" | tee -a "$LOG_FILE"
+        if [ -n "$MANAGED_WORKER_LOCK" ]; then
+            echo "$verdict" > "$LOG_FILE.replay"
+        fi
+    fi
+fi
 
 echo ""
 echo -e "${GREEN}================================${NC}"
