@@ -1101,6 +1101,7 @@ def stream_events(
     source: Iterable[bytes] | None = None,
     *,
     session_capture: Callable[[str], None] | None = None,
+    record_observer: Callable[[object], None] | None = None,
 ) -> StreamStatus:
     """Persist both views independently and report sink health.
 
@@ -1207,6 +1208,8 @@ def stream_events(
                 final_plain_diagnostic = ""
                 final_plain_block.clear()
                 final_plain_line_count = 0
+        if record_observer is not None and record is not _INVALID_RECORD:
+            record_observer(record)
         detected_session_id = _session_id(adapter_name, record)
         if detected_session_id is not None and detected_session_id not in seen_session_ids:
             seen_session_ids.add(detected_session_id)

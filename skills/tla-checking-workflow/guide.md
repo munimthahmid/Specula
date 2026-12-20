@@ -119,13 +119,15 @@ This pipeline runs `claude --print` (non-interactive batch mode). The harness ex
   ```
 - ✅ **MCP tools are blocking and safe**: `get_tlc_summary`, `run_trace_validation`, etc. return when the work is done — use these in preference to manual polling whenever applicable.
 
-**Wrap any potentially-deadlocking command in `timeout`.** Concurrent test suites, build steps that take locks, network calls, anything that might hang under bug conditions — give it an outer `timeout N` so the agent isn't held hostage by a deadlock in the system under test:
+**Wrap any potentially-deadlocking command in `timeout -k`.** Concurrent test suites, build steps that take locks, network calls, anything that might hang under bug conditions — give it an outer `timeout -k 10s N` (so processes ignoring `SIGTERM` get `SIGKILL`) and redirect `< /dev/null` (so PTY-backed harnesses like `agy` do not hang waiting on stdin EOF or persistent daemons like Gradle):
 
 ```bash
-timeout 10m cargo test --test foo            # not just `cargo test --test foo`
-timeout 5m  make build                       # not just `make build`
-timeout 30m java tlc2.TLC ...                # TLC has its own -t flag too; outer timeout is belt-and-suspenders
+timeout -k 10s 10m cargo test --test foo < /dev/null            # not just `cargo test --test foo`
+timeout -k 10s 5m  ./gradlew --no-daemon --console=plain ... < /dev/null
+timeout -k 10s 30m java tlc2.TLC ... < /dev/null                # TLC has its own -t flag too; outer timeout is belt-and-suspenders
 ```
+
+Before ending your turn in a PTY-backed harness (such as `agy`), stop/cancel any lingering background shell tasks — an unclosed background task can prevent the CLI from exiting even after your final response.
 
 Pick `N` from the expected runtime and available budget, allowing enough time for large builds or long tests. Investigate an unexpected timeout before retrying: distinguish slow progress, resource exhaustion, and a possible deadlock. A timeout alone does not establish a bug.
 

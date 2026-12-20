@@ -55,7 +55,11 @@ import specular.progress as progress_module  # noqa: E402
 import specular.quota as quota  # noqa: E402
 from specular import notes, phaselib, resource_summary, resumelib, snapshotlib, tlc_tasks  # noqa: E402
 from specular.adapters.utils.policy import POLICY_BLOCKED_RC  # noqa: E402
-from specular.adapters.utils.transient import AUTH_REFRESH_FAILURE_RC, TRANSIENT_FAILURE_RC  # noqa: E402
+from specular.adapters.utils.transient import (  # noqa: E402
+    AUTH_REFRESH_FAILURE_RC,
+    STALL_TIMEOUT_RC,
+    TRANSIENT_FAILURE_RC,
+)
 from specular.output_index import BYOM_REPORT_FILENAME  # noqa: E402
 from specular.progress import ProgressConfig, RunningAgent  # noqa: E402
 from specular.rules import RULES_SEPARATOR, RULES_TITLE, rules_block, with_rules  # noqa: E402
@@ -901,6 +905,15 @@ class TestArgErrors(PhaseCase):
         rc, out = self.dry_run(spec, extra=["--agent=codex", "--codex-profile=glm"])
         self.assertEqual(rc, 0, out)
         self.assertIn("--codex-profile=glm", out)
+
+    def test_agy_project_appears_only_in_agy_dry_run_command(self) -> None:
+        spec = BY_KEY["code_analysis"]
+        rc, out = self.dry_run(spec, extra=["--agent=agy", "--agy-project=my-proj"])
+        self.assertEqual(rc, 0, out)
+        self.assertIn("--agy-project=my-proj", out)
+        rc, out = self.dry_run(spec, extra=["--agent=claude-code", "--agy-project=my-proj"])
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("--agy-project=", out)
 
     def test_bad_max_parallel(self) -> None:
         rc, out = self.run_phase("code_analysis", ["--max-parallel=abc", self.artifact_flag(), NAME])
@@ -3788,6 +3801,13 @@ class TestRunAgentBlocking(PhaseCase):
             ("74 74 72 0", AUTH_REFRESH_FAILURE_RC, 3),
             # The ordinary transient budget is unaffected by an earlier refresh failure.
             ("72 74 74 74 0", 0, 5),
+            # A stalled invocation resumes up to STALL_TIMEOUT_RESUMES (3) times.
+            (f"{STALL_TIMEOUT_RC} 0", 0, 2),
+            (
+                f"{STALL_TIMEOUT_RC} {STALL_TIMEOUT_RC} {STALL_TIMEOUT_RC} {STALL_TIMEOUT_RC} {STALL_TIMEOUT_RC}",
+                STALL_TIMEOUT_RC,
+                4,
+            ),
         )
         for codes, expected_rc, invocations in cases:
             with self.subTest(codes=codes):
@@ -3806,6 +3826,46 @@ class TestRunAgentBlocking(PhaseCase):
                 self.assertEqual(rc, expected_rc, text)
                 self.assertEqual(count.read_text(), "x" * invocations)
                 self.assertEqual(text, f"attempt-{invocations}\n")
+
+    def test_stall_timeout_resumes_exact_session_with_stall_recovery_prompt(self) -> None:
+        adapter = self.tmp() / "adapter.sh"
+        count = self.tmp() / "count"
+        captures = self.tmp()
+        adapter.write_text(
+            "#!/bin/sh\n"
+            "set -eu\n"
+            'printf x >> "$COUNT_FILE"\n'
+            'attempt=$(wc -c < "$COUNT_FILE" | tr -d " ")\n'
+            'for arg do case "$arg" in '
+            "--prompt-file=*) prompt=${arg#*=} ;; "
+            "--log=*) log=${arg#*=} ;; "
+            "--resume-state=*) resume=${arg#*=} ;; "
+            "esac; done\n"
+            'if [ ! -f "$resume" ]; then printf "conv-stall-session\\n" > "$resume"; fi\n'
+            'cp "$prompt" "$CAPTURE_DIR/prompt-$attempt.md"\n'
+            'printf "attempt-%s\\n" "$attempt" > "$log"\n'
+            f'if [ "$attempt" -eq 1 ]; then exit {STALL_TIMEOUT_RC}; fi\n'
+            "exit 0\n"
+        )
+        adapter.chmod(0o755)
+        self.set_env("COUNT_FILE", str(count))
+        self.set_env("CAPTURE_DIR", str(captures))
+        with mock.patch("specular.phaselib.time.sleep"):
+            rc, text = phaselib.run_agent_blocking(
+                adapter,
+                "original finding prompt",
+                captures / "turn.prompt.md",
+                captures / "turn.log",
+                phase_key="bug_confirmation",
+                work_dir=self.work_dir(),
+                claude_alias="profile",
+            )
+        self.assertEqual(rc, 0, text)
+        self.assertEqual(text, "attempt-2\n")
+        self.assertEqual((captures / "prompt-1.md").read_text(), "original finding prompt")
+        resumed_prompt = (captures / "prompt-2.md").read_text()
+        self.assertIn("stalled with no progress", resumed_prompt)
+        self.assertIn("/dev/null", resumed_prompt)
 
     def test_rate_limit_replay_preserves_exact_session_and_spent_retry_budgets(self) -> None:
         adapter = self.tmp() / "adapter.sh"

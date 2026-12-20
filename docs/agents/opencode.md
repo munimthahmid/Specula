@@ -10,7 +10,7 @@ Install the CLI with `curl -fsSL https://opencode.ai/v2/install | bash` or `npm 
 
 ## Models and accounts
 
-OpenCode also reads `OPENCODE_MODEL` and `OPENCODE_EFFORT`. Model names take OpenCode's `provider/model` form, for example `--model=PROVIDER/MODEL`. OpenCode calls the effort the model's variant, and which values exist depends on the model.
+Specular's OpenCode adapter also reads `OPENCODE_MODEL` and `OPENCODE_EFFORT`. Model names take OpenCode's `provider/model` form, for example `--model=PROVIDER/MODEL`. OpenCode calls the effort the model's variant, and which values exist depends on the model.
 
 ## Sandbox
 

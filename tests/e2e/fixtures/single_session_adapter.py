@@ -383,7 +383,7 @@ else:
     if repo:
         repo_file.write_text(repo[1])
     repo_path = Path(repo_file.read_text())
-    (repo_path / "worker.txt").write_text(name)
+    assert (repo_path / "logic.txt").is_file()
     block(f"worker-{name}")
     if (here / f"quota-after-{name}").exists():
         (here / "quota-over").touch()

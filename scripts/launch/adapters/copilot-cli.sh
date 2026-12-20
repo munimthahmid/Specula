@@ -51,6 +51,7 @@ AUTH_REFRESH_FAILURE_RC=72  # Keep in sync with src/specular/adapters/utils/tran
 PLAIN_TRANSIENT_DIAGNOSTIC_RC=78  # Internal event-stream candidate; never returned to the runner.
 SESSION_CHANGED_RC=79  # The CLI continued another session; keep in sync with src/specular/adapters/utils/resume.py.
 RESUME_STATE_ERROR_RC=80  # Internal event-stream integrity failure; never returned to the runner. Keep in sync with resume.py.
+STALL_TIMEOUT_RC=81  # Adapter watchdog stall contract; never a native passthrough. Keep in sync with transient.py.
 
 for arg in "$@"; do
   case "$arg" in
@@ -390,7 +391,7 @@ if [[ -z "$ACTIVITY_LOG" ]]; then
   if (( COPILOT_RC != 0 )); then
     report_failed_cli "$COPILOT_RC"
   fi
-  if (( COPILOT_RC == TRANSIENT_FAILURE_RC || COPILOT_RC == AUTH_REFRESH_FAILURE_RC )); then
+  if (( COPILOT_RC == TRANSIENT_FAILURE_RC || COPILOT_RC == AUTH_REFRESH_FAILURE_RC || COPILOT_RC == STALL_TIMEOUT_RC )); then
     exit 1
   fi
   if (( USAGE_RC != 0 )); then
@@ -482,7 +483,7 @@ if (( COPILOT_RC != 0 )) && [[ "$COPILOT_JSON_STREAM" != true ]] && failed_log_i
 fi
 if (( COPILOT_RC != 0 )); then
   report_failed_cli "$COPILOT_RC"
-  if (( COPILOT_RC == TRANSIENT_FAILURE_RC || COPILOT_RC == AUTH_REFRESH_FAILURE_RC )); then
+  if (( COPILOT_RC == TRANSIENT_FAILURE_RC || COPILOT_RC == AUTH_REFRESH_FAILURE_RC || COPILOT_RC == STALL_TIMEOUT_RC )); then
     exit 1
   fi
   exit "$COPILOT_RC"

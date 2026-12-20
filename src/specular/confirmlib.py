@@ -99,6 +99,8 @@ _LEGACY_DIFF_ABBREVS = range(7, 13)
 _CANDIDATE_CACHE = ".candidates-cache.json"
 
 _VERDICT_RE = re.compile(r"^\s*VERDICT:\s*(.+?)\s*$", re.MULTILINE)
+WORKTREE_REQUEST = "WORKTREE: REQUEST"
+_WORKTREE_REQUEST_RE = re.compile(r"^\s*WORKTREE:\s*REQUEST\s*$", re.IGNORECASE)
 _MIN_EVIDENCE_CHARS = 20
 _rr_lock = threading.RLock()
 _print_lock = threading.Lock()
@@ -171,6 +173,14 @@ def parse_verdict(text: str) -> str | None:
     return raw if raw in CANON else None
 
 
+def parse_worktree_request(text: str) -> bool:
+    """Whether the agent ended its response with a plain-text ``WORKTREE: REQUEST`` line."""
+    for line in reversed((text or "").splitlines()):
+        if line.strip():
+            return _WORKTREE_REQUEST_RE.fullmatch(line) is not None
+    return False
+
+
 @dataclass
 class Finding:
     data: dict[str, Any]
@@ -204,6 +214,16 @@ class _RepairTurn:
 
 
 @dataclass
+class _WorktreeContinuation:
+    """Resume a turn in a newly provisioned isolated worktree after a write request."""
+
+    turn: int
+    role: str
+    prompt_digest: str
+    repo: str
+
+
+@dataclass
 class _VerdictFix:
     """Keep the original response while its session corrects only the verdict line."""
 
@@ -212,6 +232,7 @@ class _VerdictFix:
     prompt_digest: str
     original: str
     evidence: dict[str, str]
+    session_role: str = ""
 
 
 @dataclass
@@ -227,6 +248,31 @@ class _IssueFix:
     evidence: dict[str, str] | None = None
 
 
+@dataclass(frozen=True)
+class _LocalChanges:
+    """Local source changes copied into a worktree, as recorded when it was made."""
+
+    revision: str  # the commit the worktree was checked out at
+    patch: bytes  # `git diff --binary HEAD` of the source checkout
+    untracked: tuple[Path, ...]  # untracked paths copied from the source tree
+
+
+@dataclass(frozen=True)
+class _SharedRecord:
+    """What a shared worktree was built from: the source identity and the changes copied in."""
+
+    repo_identity: dict[str, str]
+    changes: _LocalChanges
+
+
+@dataclass
+class _SharedWorktree:
+    """One shared read-only worktree per target, snapshotting the source at Phase 4 start."""
+
+    path: Path
+    repo_identity: dict[str, str]
+
+
 @dataclass
 class _FindingLease:
     """Per-finding state retained until a terminal verdict is durably saved."""
@@ -237,12 +283,18 @@ class _FindingLease:
     source_repo: str = ""
     fingerprint: str = ""
     state_path: Path | None = None
+    has_worktree: bool = False
+    shared_worktree: bool = False
+    shared_worktree_path: str = ""
     initialized: bool = False
     repair_retry_used: bool = False
     completed_turns: dict[tuple[int, str], _CompletedTurn] = field(default_factory=dict)
     turn_cwds: dict[tuple[int, str], Path] = field(default_factory=dict)
+    turn_repos: dict[tuple[int, str], str] = field(default_factory=dict)
+    worktree_turns: set[tuple[int, str]] = field(default_factory=set)
     repair_turns: dict[tuple[int, str], _RepairTurn] = field(default_factory=dict)
     no_correction_drafts: dict[tuple[int, str], str] = field(default_factory=dict)
+    worktree_continuation: _WorktreeContinuation | None = None
     verdict_fix: _VerdictFix | None = None
     issue_fix: _IssueFix | None = None
     _run_lock: Any = field(default_factory=threading.RLock, repr=False, compare=False)
@@ -267,11 +319,22 @@ def _lease_atomic_write(path: Path, value: dict[str, Any]) -> None:
             tmp.unlink()
 
 
-def _turn_result_file(cfg: ConfirmConfig, f: Finding, turn_no: int, role: str, text: str) -> Path:
-    log = f.fdir / f"turn{turn_no:02d}_{role}.log"
-    result = log.with_name(f"{log.stem}.last-message.txt") if cfg.adapter.stem == "codex" else log
-    if result.is_file() and result.read_text(errors="replace") == text:
-        return result
+def _turn_result_file(
+    cfg: ConfirmConfig,
+    f: Finding,
+    turn_no: int,
+    role: str,
+    text: str,
+    lease: _FindingLease | None = None,
+) -> Path:
+    candidates = (
+        (f"{role}-worktree", role) if lease is not None and (turn_no, role) in lease.worktree_turns else (role,)
+    )
+    for candidate_role in candidates:
+        log = f.fdir / f"turn{turn_no:02d}_{candidate_role}.log"
+        result = log.with_name(f"{log.stem}.last-message.txt") if cfg.adapter.stem == "codex" else log
+        if result.is_file() and result.read_text(errors="replace") == text:
+            return result
     # Unit embedders may replace the adapter primitive without creating its
     # normal result file. Keep one uniform durable result in that case.
     result = f.fdir / f"turn{turn_no:02d}_{role}.accepted.txt"
@@ -284,7 +347,7 @@ def _persist_lease(cfg: ConfirmConfig, f: Finding, lease: _FindingLease) -> None
         return
     completed: list[dict[str, Any]] = []
     for (turn_no, role), item in sorted(lease.completed_turns.items()):
-        result_path = item.result_path or _turn_result_file(cfg, f, turn_no, role, item.text)
+        result_path = item.result_path or _turn_result_file(cfg, f, turn_no, role, item.text, lease)
         try:
             relative = result_path.absolute().relative_to(f.fdir.absolute())
         except ValueError as exc:
@@ -321,7 +384,9 @@ def _persist_lease(cfg: ConfirmConfig, f: Finding, lease: _FindingLease) -> None
         "fingerprint": lease.fingerprint,
         "source_repo": lease.source_repo or (str(Path(cfg.repo_dir).absolute()) if cfg.repo_dir else ""),
         "repo_for_agent": lease.repo_for_agent,
-        "worktree": bool(cfg.worktree and cfg.repo_dir),
+        "worktree": lease.has_worktree,
+        "shared_worktree": lease.shared_worktree,
+        "shared_worktree_path": lease.shared_worktree_path,
         "initialized": lease.initialized,
         "repair_retry_used": lease.repair_retry_used,
         "completed_turns": completed,
@@ -329,6 +394,10 @@ def _persist_lease(cfg: ConfirmConfig, f: Finding, lease: _FindingLease) -> None
             {"turn": turn, "role": role, "path": str(path.absolute())}
             for (turn, role), path in sorted(lease.turn_cwds.items())
         ],
+        "turn_repos": [
+            {"turn": turn, "role": role, "repo": repo} for (turn, role), repo in sorted(lease.turn_repos.items())
+        ],
+        "worktree_turns": [{"turn": turn, "role": role} for turn, role in sorted(lease.worktree_turns)],
         "repair_turns": repair_turns,
         "no_correction_drafts": [
             {
@@ -338,6 +407,9 @@ def _persist_lease(cfg: ConfirmConfig, f: Finding, lease: _FindingLease) -> None
             }
             for (previous_turn, previous_role), draft_digest in sorted(lease.no_correction_drafts.items())
         ],
+        "worktree_continuation": (
+            asdict(lease.worktree_continuation) if lease.worktree_continuation is not None else None
+        ),
         "verdict_fix": asdict(lease.verdict_fix) if lease.verdict_fix is not None else None,
         "issue_fix": (
             None
@@ -382,12 +454,17 @@ def _load_lease(cfg: ConfirmConfig, f: Finding) -> _FindingLease:
     source_repo = value.get("source_repo")
     repo_for_agent = value.get("repo_for_agent")
     retained_worktree = value.get("worktree")
+    retained_shared = value.get("shared_worktree", False)
+    shared_worktree_path = value.get("shared_worktree_path", "")
     initialized = value.get("initialized")
     repair_retry_used = value.get("repair_retry_used")
     if (
         not isinstance(source_repo, str)
         or not isinstance(repo_for_agent, str)
         or not isinstance(retained_worktree, bool)
+        or not isinstance(retained_shared, bool)
+        or not isinstance(shared_worktree_path, str)
+        or (retained_worktree and retained_shared)
         or not isinstance(initialized, bool)
         or not isinstance(repair_retry_used, bool)
     ):
@@ -395,8 +472,10 @@ def _load_lease(cfg: ConfirmConfig, f: Finding) -> _FindingLease:
     current_source = str(Path(cfg.repo_dir).absolute()) if cfg.repo_dir else ""
     if source_repo != current_source:
         raise ConfirmationFailed(f"{f.id}: retained source repository no longer matches")
-    if retained_worktree != bool(cfg.worktree and cfg.repo_dir):
+    if (retained_worktree or retained_shared) and not bool(cfg.worktree and cfg.repo_dir):
         raise ConfirmationFailed(f"{f.id}: retained worktree mode no longer matches")
+    if shared_worktree_path and not _is_shared_worktree_path(cfg, Path(shared_worktree_path)):
+        raise ConfirmationFailed(f"{f.id}: invalid retained shared worktree path")
     if retained_worktree:
         repo_path = _safe_retained_path(Path(repo_for_agent), f.fdir.absolute(), "worktree")
         probe = subprocess.run(
@@ -410,9 +489,33 @@ def _load_lease(cfg: ConfirmConfig, f: Finding) -> _FindingLease:
         if _is_snapshot_worktree(cfg, repo_path):
             cleanup = _retained_worktree_cleanup(_snapshot_repo(cfg), repo_path, f.id, clean_git_environment())
         else:
-            cleanup = _retained_worktree_cleanup(
-                Path(source_repo), repo_path, f.id, _dispatcher_git_env(Path(source_repo))
+            git_root, _ = _worktree_git_root(cfg, repo_path, source_repo)
+            cleanup = _retained_worktree_cleanup(git_root, repo_path, f.id, _dispatcher_git_env(git_root))
+    elif retained_shared:
+        confirmation_dir = cfg.ws.work_dir(cfg.name).absolute() / "confirmation"
+        repo_path = _safe_retained_path(Path(repo_for_agent), confirmation_dir, "shared worktree")
+        if not _is_shared_worktree_path(cfg, repo_path):
+            raise ConfirmationFailed(f"{f.id}: retained shared worktree path is unsafe")
+        probe = subprocess.run(
+            ["git", "-C", str(repo_path), "rev-parse", "--is-inside-work-tree"],
+            env=_dispatcher_git_env(repo_path),
+            capture_output=True,
+            text=True,
+        )
+        if probe.returncode != 0 or probe.stdout.strip() != "true":
+            raise ConfirmationFailed(f"{f.id}: retained shared worktree is unavailable")
+        record = _load_shared_record(repo_path)
+        # The checkpoint matches the current source (checked above); a later run
+        # may have rebuilt the shared worktree from other source since.
+        if record is not None and record.repo_identity not in _repo_cache_identities(cfg):
+            raise ConfirmationFailed(
+                f"{f.id}: the shared worktree now holds a different source snapshot; pass --fresh-context to start over"
             )
+        cfg._register_retained_shared_worktree(repo_path, record.repo_identity if record is not None else None)
+        shared_worktree_path = shared_worktree_path or repo_for_agent
+
+        def cleanup() -> None:
+            return None
     else:
         if repo_for_agent != current_source:
             raise ConfirmationFailed(f"{f.id}: retained repository no longer matches")
@@ -427,20 +530,62 @@ def _load_lease(cfg: ConfirmConfig, f: Finding) -> _FindingLease:
         source_repo=source_repo,
         fingerprint=fingerprint,
         state_path=path,
+        has_worktree=retained_worktree,
+        shared_worktree=retained_shared,
+        shared_worktree_path=shared_worktree_path,
     )
     lease.initialized = initialized
     lease.repair_retry_used = repair_retry_used
     raw_cwds = value.get("turn_cwds", [])
+    raw_turn_repos = value.get("turn_repos", [])
+    raw_wt_turns = value.get("worktree_turns", [])
     raw_completed = value.get("completed_turns", [])
     raw_repairs = value.get("repair_turns", [])
     raw_no_corrections = value.get("no_correction_drafts")
     if (
         not isinstance(raw_cwds, list)
+        or not isinstance(raw_turn_repos, list)
+        or not isinstance(raw_wt_turns, list)
         or not isinstance(raw_completed, list)
         or not isinstance(raw_repairs, list)
         or not isinstance(raw_no_corrections, list)
     ):
         raise ConfirmationFailed(f"{f.id}: invalid Phase 4 resume checkpoint lists")
+    valid_turn_repos = {source_repo, repo_for_agent}
+    if shared_worktree_path:
+        valid_turn_repos.add(shared_worktree_path)
+    for item in raw_turn_repos:
+        if not isinstance(item, dict):
+            raise ConfirmationFailed(f"{f.id}: invalid retained turn repo")
+        turn = item.get("turn")
+        role = item.get("role")
+        raw_repo = item.get("repo")
+        if (
+            not isinstance(turn, int)
+            or isinstance(turn, bool)
+            or turn < 1
+            or role not in {"A", "B", "A-repair"}
+            or not isinstance(raw_repo, str)
+            or raw_repo not in valid_turn_repos
+        ):
+            raise ConfirmationFailed(f"{f.id}: invalid retained turn repo")
+        if (turn, role) in lease.turn_repos:
+            raise ConfirmationFailed(f"{f.id}: duplicate retained turn repo")
+        lease.turn_repos[(turn, role)] = raw_repo
+    for item in raw_wt_turns:
+        if not isinstance(item, dict):
+            raise ConfirmationFailed(f"{f.id}: invalid retained worktree turn")
+        turn = item.get("turn")
+        role = item.get("role")
+        if (
+            not isinstance(turn, int)
+            or isinstance(turn, bool)
+            or turn < 1
+            or role not in {"A", "B"}
+            or (turn, role) in lease.worktree_turns
+        ):
+            raise ConfirmationFailed(f"{f.id}: invalid retained worktree turn")
+        lease.worktree_turns.add((turn, role))
     for item in raw_cwds:
         if not isinstance(item, dict):
             raise ConfirmationFailed(f"{f.id}: invalid retained turn cwd")
@@ -569,11 +714,31 @@ def _load_lease(cfg: ConfirmConfig, f: Finding) -> _FindingLease:
             verdict,
             disabled,
         )
+    raw_wt = value.get("worktree_continuation")
+    if raw_wt is not None:
+        if not isinstance(raw_wt, dict):
+            raise ConfirmationFailed(f"{f.id}: invalid worktree continuation checkpoint")
+        wt_turn, wt_role = raw_wt.get("turn"), raw_wt.get("role")
+        if (
+            type(wt_turn) is not int
+            or wt_turn < 1
+            or wt_role not in ("A", "B")
+            or (wt_turn, wt_role) not in lease.turn_cwds
+            or (wt_turn, wt_role) in lease.completed_turns
+            or not isinstance(raw_wt.get("prompt_digest"), str)
+            or raw_wt.get("repo") != lease.repo_for_agent
+            or not lease.has_worktree
+            or value.get("verdict_fix") is not None
+            or value.get("issue_fix") is not None
+        ):
+            raise ConfirmationFailed(f"{f.id}: invalid worktree continuation checkpoint")
+        lease.worktree_continuation = _WorktreeContinuation(wt_turn, wt_role, raw_wt["prompt_digest"], raw_wt["repo"])
     raw_fix = value.get("verdict_fix")
     if raw_fix is not None:
         if not isinstance(raw_fix, dict):
             raise ConfirmationFailed(f"{f.id}: invalid verdict correction checkpoint")
         turn, role = raw_fix.get("turn"), raw_fix.get("role")
+        session_role = raw_fix.get("session_role", "")
         if (
             type(turn) is not int
             or role not in ("A", "B")
@@ -581,11 +746,15 @@ def _load_lease(cfg: ConfirmConfig, f: Finding) -> _FindingLease:
             or (turn, role) in lease.completed_turns
             or not isinstance(raw_fix.get("prompt_digest"), str)
             or not isinstance(raw_fix.get("original"), str)
+            or not isinstance(session_role, str)
+            or session_role not in ("", role, f"{role}-worktree")
             or not _valid_evidence_snapshot(f, raw_fix.get("evidence"))
             or value.get("issue_fix") is not None
         ):
             raise ConfirmationFailed(f"{f.id}: invalid verdict correction checkpoint")
-        lease.verdict_fix = _VerdictFix(turn, role, raw_fix["prompt_digest"], raw_fix["original"], raw_fix["evidence"])
+        lease.verdict_fix = _VerdictFix(
+            turn, role, raw_fix["prompt_digest"], raw_fix["original"], raw_fix["evidence"], session_role
+        )
     raw_issue_fix = value.get("issue_fix")
     if raw_issue_fix is not None:
         worker_turn = raw_issue_fix.get("worker_turn") if isinstance(raw_issue_fix, dict) else None
@@ -668,6 +837,8 @@ class ConfirmConfig:
     after_scenarios: bool = False
     # Codex config profile (`codex exec -p NAME`); None = the base Codex config.
     codex_profile: str | None = None
+    # Antigravity CLI project name or ID (`agy --project NAME`); None = AGY_PROJECT or default.
+    agy_project: str | None = None
     # Runtime-only cursors survive this config's automatic rc75 retries. They
     # are deliberately absent from candidate/verdict fingerprints and disk.
     _policy_states: dict[tuple[str, ...], tuple[str, PolicyRetryState]] = field(
@@ -682,6 +853,37 @@ class ConfirmConfig:
         default_factory=dict, init=False, repr=False, compare=False
     )
     _finding_leases_lock: Any = field(default_factory=threading.Lock, init=False, repr=False, compare=False)
+    _shared_worktree: _SharedWorktree | None = field(default=None, init=False, repr=False, compare=False)
+    _shared_worktree_lock: Any = field(default_factory=threading.Lock, init=False, repr=False, compare=False)
+
+    def acquire_shared_worktree(self) -> _SharedWorktree:
+        """Create once or reuse this target's shared read-only worktree."""
+        with self._shared_worktree_lock:
+            if self._shared_worktree is not None:
+                return self._shared_worktree
+            shared = _create_shared_worktree(self)
+            self._shared_worktree = shared
+            return shared
+
+    def _register_retained_shared_worktree(
+        self, path: Path, repo_identity: dict[str, str] | None = None
+    ) -> _SharedWorktree:
+        """Adopt an existing shared read-only worktree restored from a resume lease."""
+        with self._shared_worktree_lock:
+            if self._shared_worktree is not None and self._shared_worktree.path.resolve() == path.resolve():
+                return self._shared_worktree
+            shared = _SharedWorktree(path=path, repo_identity=repo_identity or _repo_cache_identity(self))
+            self._shared_worktree = shared
+            return shared
+
+    def forget_shared_worktree(self) -> None:
+        """Let the next confirmation run snapshot the source again.
+
+        The worktree itself stays on disk: reproduction scripts written during
+        read-only turns may depend on it, like the per-finding worktrees. The
+        next run replaces it through the stale-worktree path."""
+        with self._shared_worktree_lock:
+            self._shared_worktree = None
 
     def policy_state(self, key: tuple[str, ...], prompt: str) -> PolicyRetryState:
         """Return the cursor for one stable logical turn in this target run."""
@@ -759,8 +961,11 @@ class ConfirmConfig:
                 return
             lease.completed_turns.clear()
             lease.turn_cwds.clear()
+            lease.turn_repos.clear()
+            lease.worktree_turns.clear()
             lease.repair_turns.clear()
             lease.no_correction_drafts.clear()
+            lease.worktree_continuation = None
             lease.verdict_fix = None
             lease.issue_fix = None
             if not retain_worktree:
@@ -780,6 +985,7 @@ class ConfirmConfig:
             finding_ids = list(self._finding_leases)
         for finding_id in finding_ids:
             self.release_finding_lease(finding_id)
+        self.forget_shared_worktree()
         self.clear_policy_states()
 
 
@@ -802,17 +1008,44 @@ class Outcome:
 # ── prompt builders ──────────────────────────────────────────────────────────
 
 
-def _context(cfg: ConfirmConfig, f: Finding, repo_for_agent: str) -> str:
-    wd = cfg.ws.work_dir(cfg.name).absolute()
+def _is_isolated_worktree(f: Finding, repo: Path) -> bool:
+    """Whether *repo* is a per-finding isolated worktree under ``f.fdir``."""
+    try:
+        return repo.resolve().is_relative_to(f.fdir.resolve())
+    except OSError:
+        return False
+
+
+def _repo_context_value(cfg: ConfirmConfig, f: Finding, repo_for_agent: str) -> str:
     repo = repo_for_agent
-    if repo and _is_snapshot_worktree(cfg, Path(repo)):
+    if not repo:
+        return repo
+    notes: list[str] = []
+    if _is_snapshot_worktree(cfg, Path(repo)):
         # Part of the value, not the template, so verdicts cached under the
         # current prompt files stay valid.
-        repo += (
-            "\n  - This checkout comes from a Specular snapshot of the source. Its Git history"
+        notes.append(
+            "This checkout comes from a Specular snapshot of the source. Its Git history"
             " contains only that snapshot, not the project's history; look for earlier reports"
             " and fixes in the issue tracker."
         )
+    if cfg.worktree and not _is_isolated_worktree(f, Path(repo)):
+        notes.append(
+            "This checkout is a shared read-only worktree: do not edit files or run"
+            " builds that write into it. Stay here for read-only investigation and external repro"
+            " scripts. If you need to edit source files or run an in-tree build/test, end your"
+            f" response with a single plain-text line `{WORKTREE_REQUEST}` (without a `VERDICT:`"
+            " line) and the dispatcher will create an isolated writable worktree and continue your"
+            " session."
+        )
+    if not notes:
+        return repo
+    return repo + "".join(f"\n  - {note}" for note in notes)
+
+
+def _context(cfg: ConfirmConfig, f: Finding, repo_for_agent: str) -> str:
+    wd = cfg.ws.work_dir(cfg.name).absolute()
+    repo = _repo_context_value(cfg, f, repo_for_agent)
     return render(
         "confirmation/context",
         finding_json=json.dumps(f.data, indent=2, ensure_ascii=False),
@@ -861,6 +1094,31 @@ def prompt_reproduce(cfg: ConfirmConfig, f: Finding, repo: str) -> str:
         )
         + _worker_notes(cfg, f)
         + cfg.prompt_extra
+    )
+
+
+def prompt_worktree_ready(
+    cfg: ConfirmConfig,
+    f: Finding,
+    repo: str,
+    *,
+    resumed: bool,
+    previous_log: Path,
+) -> str:
+    fallback_context = ""
+    if not resumed:
+        fallback_context = (
+            f"\nPrevious read-only turn log: {previous_log.absolute()}\n\n"
+            + _context(cfg, f, repo)
+            + _worker_notes(cfg, f)
+            + cfg.prompt_extra
+        )
+    return render(
+        "confirmation/worktree-ready",
+        finding_id=f.id,
+        repo=_repo_context_value(cfg, f, repo),
+        canon=" / ".join(CANON),
+        fallback_context=fallback_context,
     )
 
 
@@ -986,6 +1244,7 @@ def run_turn(
         model=cfg.model,
         effort=cfg.effort,
         codex_profile=cfg.codex_profile,
+        agy_project=cfg.agy_project,
         # A fresh conversation cannot restate the original worker's conclusion.
         policy_retries=0 if role.endswith("-verdict") else cfg.policy_retries,
         transient_resumes=cfg.transient_resumes,
@@ -1011,11 +1270,80 @@ def run_turn(
 def _run_verdict_turn(
     cfg: ConfirmConfig, f: Finding, role: str, turn_no: int, prompt: str, *, cwd: Path, lease: _FindingLease
 ) -> tuple[str | None, str]:
-    """Ask the original worker once for a missing verdict, retaining its evidence."""
+    """Run a verdict turn, provisioning a worktree on demand and recovering a missing verdict once."""
+    prompt_digest = _turn_prompt_digest(prompt)
     fix = lease.verdict_fix
-    session = f.fdir / f"turn{turn_no:02d}_{role}.resume.json"
+    wt_cont = lease.worktree_continuation
+    session_role = role
+    continuation_answered = False
     if fix is None or (turn_no, role) in lease.completed_turns:
-        status, text = run_turn(cfg, f, role, turn_no, prompt, cwd=cwd, lease=lease)
+        if (
+            wt_cont is None
+            and lease.has_worktree
+            and (turn_no, role) in lease.worktree_turns
+            and (turn_no, role) not in lease.completed_turns
+        ):
+            # The worktree continuation already answered but the turn was never
+            # accepted (e.g. its artifacts failed validation). Resume that
+            # session, not the read-only one it started from.
+            wt_cont = _WorktreeContinuation(turn_no, role, prompt_digest, lease.repo_for_agent)
+            continuation_answered = True
+        if wt_cont is None or (turn_no, role) in lease.completed_turns:
+            if (turn_no, role) not in lease.completed_turns:
+                lease.worktree_turns.discard((turn_no, role))
+            status, text = run_turn(cfg, f, role, turn_no, prompt, cwd=cwd, lease=lease)
+            if (
+                status is None
+                and parse_worktree_request(text)
+                and cfg.worktree
+                and cfg.repo_dir
+                and not cfg.dry_run
+                and not lease.has_worktree
+            ):
+                wt = _ensure_worktree(cfg, f, lease)
+                wt_cont = _WorktreeContinuation(turn_no, role, prompt_digest, wt)
+                lease.worktree_continuation = wt_cont
+                lease.worktree_turns.add((turn_no, role))
+                _persist_lease(cfg, f, lease)
+        if wt_cont is not None and (turn_no, role) not in lease.completed_turns:
+            if (wt_cont.turn, wt_cont.role, wt_cont.prompt_digest) != (turn_no, role, prompt_digest):
+                raise ConfirmationFailed(f"{f.id}: worktree continuation no longer matches the original turn")
+            lease.worktree_turns.add((turn_no, role))
+            base_session = f.fdir / f"turn{turn_no:02d}_{role}.resume.json"
+            resume_session = base_session if base_session.is_file() and not base_session.is_symlink() else None
+            continuation_role = f"{role}-worktree"
+            own_session = f.fdir / f"turn{turn_no:02d}_{continuation_role}.resume.json"
+            if (
+                continuation_answered
+                and resumelib.manual_mode()
+                and own_session.is_file()
+                and not own_session.is_symlink()
+            ):
+                # Continue the worktree session itself, with the usual manual-resume
+                # prompt that points the agent at why its answer was not accepted.
+                resume_session = None
+            continuation_prompt = prompt_worktree_ready(
+                cfg,
+                f,
+                wt_cont.repo,
+                resumed=resume_session is not None,
+                previous_log=f.fdir / f"turn{turn_no:02d}_{role}.log",
+            )
+            status, text = run_turn(
+                cfg,
+                f,
+                continuation_role,
+                turn_no,
+                continuation_prompt,
+                cwd=cwd,
+                lease=lease,
+                resume_from=resume_session,
+            )
+            cfg.clear_policy_states(("finding", f.id, str(turn_no), continuation_role))
+            lease.worktree_continuation = None
+            _persist_lease(cfg, f, lease)
+            session_role = continuation_role
+        session = f.fdir / f"turn{turn_no:02d}_{session_role}.resume.json"
         if (
             status is not None
             or len(_without_verdict_lines(text)) < _MIN_EVIDENCE_CHARS
@@ -1023,14 +1351,22 @@ def _run_verdict_turn(
             or session.is_symlink()
         ):
             return status, text
-        fix = _VerdictFix(turn_no, role, _turn_prompt_digest(prompt), text, _snapshot_issue_evidence(cfg, f))
+        fix = _VerdictFix(
+            turn_no,
+            role,
+            prompt_digest,
+            text,
+            _snapshot_issue_evidence(cfg, f),
+            session_role=session_role,
+        )
         lease.verdict_fix = fix
         _log(f"  [{f.id}] turn {turn_no} {role}: asking the same session to correct the verdict line")
-    elif (fix.turn, fix.role, fix.prompt_digest) != (turn_no, role, _turn_prompt_digest(prompt)):
+    elif (fix.turn, fix.role, fix.prompt_digest) != (turn_no, role, prompt_digest):
         raise ConfirmationFailed(f"{f.id}: verdict correction no longer matches the original turn")
 
     # A separate logical turn keeps the first response and its session intact.
     # A rate-limit replay resumes the correction without repeating the investigation.
+    session = f.fdir / f"turn{turn_no:02d}_{fix.session_role or role}.resume.json"
     correction_role = f"{role}-verdict"
     try:
         status, reply = run_turn(
@@ -1067,7 +1403,7 @@ def _accept_turn(
 ) -> None:
     """Commit a semantically accepted turn before making it non-resumable."""
     turn_cwd = str(Path(cwd).absolute()) if cwd is not None else None
-    result_path = _turn_result_file(cfg, f, turn_no, role, text)
+    result_path = _turn_result_file(cfg, f, turn_no, role, text, lease)
     digest = hashlib.sha256(result_path.read_bytes()).hexdigest()
     lease.completed_turns[(turn_no, role)] = _CompletedTurn(
         _turn_prompt_digest(prompt),
@@ -1201,23 +1537,238 @@ def setup_repo(cfg: ConfirmConfig, f: Finding) -> tuple[str, Callable[[], None]]
         raise ConfirmationFailed(f"{f.id}: worktree isolation failed: {exc}") from exc
 
 
-def _new_finding_lease(cfg: ConfirmConfig, f: Finding) -> _FindingLease:
-    fingerprint = _verdict_fingerprint(cfg, f)
-    repo, cleanup = setup_repo(cfg, f)
+_SHARED_WORKTREE = "shared-worktree"
+
+
+def _shared_worktree_base(cfg: ConfirmConfig) -> Path:
+    return cfg.ws.work_dir(cfg.name).absolute() / "confirmation" / _SHARED_WORKTREE
+
+
+def _is_shared_worktree_path(cfg: ConfirmConfig, path: Path) -> bool:
+    confirmation_dir = (cfg.ws.work_dir(cfg.name).absolute() / "confirmation").resolve()
     try:
-        if fingerprint != _verdict_fingerprint(cfg, f):
-            raise ConfirmationFailed(f"{f.id}: inputs changed while preparing the confirmation snapshot; retry")
+        resolved = path.resolve()
+    except OSError:
+        return False
+    return resolved.parent == confirmation_dir and (
+        resolved.name == _SHARED_WORKTREE or resolved.name.startswith(f"{_SHARED_WORKTREE}-")
+    )
+
+
+def _worktree_git_root(cfg: ConfirmConfig, wt: Path, fallback_repo: str) -> tuple[Path, bool]:
+    """Return ``(git_root, is_snapshot)`` for an existing confirmation worktree."""
+    if _is_snapshot_worktree(cfg, wt):
+        return _snapshot_repo(cfg), True
+    git_env = _dispatcher_git_env(wt)
+    common = subprocess.run(
+        ["git", "-C", str(wt), "rev-parse", "--git-common-dir"],
+        env=git_env,
+        capture_output=True,
+        text=True,
+    )
+    if common.returncode == 0 and common.stdout.strip():
+        raw = Path(common.stdout.strip())
+        resolved = (wt / raw).resolve() if not raw.is_absolute() else raw.resolve()
+        return (resolved.parent if resolved.name == ".git" else resolved), False
+    return Path(fallback_repo).resolve(), False
+
+
+_SHARED_RECORDS_DIR = ".shared-worktree-records"
+_SHARED_RECORD_VERSION = 1
+
+
+def _shared_record_dir(shared_wt: Path) -> Path:
+    return shared_wt.parent / _SHARED_RECORDS_DIR / shared_wt.name
+
+
+def _save_shared_record(shared_wt: Path, record: _SharedRecord) -> None:
+    """Record what the shared worktree was built from, for resumes and writable worktrees made later."""
+    record_dir = _shared_record_dir(shared_wt)
+    _remove_path(record_dir)
+    record_dir.mkdir(parents=True)
+    (record_dir / "local.patch").write_bytes(record.changes.patch)
+    document = {
+        "version": _SHARED_RECORD_VERSION,
+        "worktree": str(shared_wt),
+        "repo_identity": record.repo_identity,
+        "revision": record.changes.revision,
+        "untracked": [os.fsdecode(path) for path in record.changes.untracked],
+    }
+    # Written last: a complete record.json implies a complete patch.
+    (record_dir / "record.json").write_text(json.dumps(document, indent=2) + "\n")
+
+
+def _load_shared_record(shared_wt: Path) -> _SharedRecord | None:
+    """Return what *shared_wt* was built from, or None when no usable record exists."""
+    record_dir = _shared_record_dir(shared_wt)
+    try:
+        document = json.loads((record_dir / "record.json").read_text())
+        patch = (record_dir / "local.patch").read_bytes()
+    except (OSError, UnicodeError, ValueError):
+        return None
+    if (
+        not isinstance(document, dict)
+        or document.get("version") != _SHARED_RECORD_VERSION
+        or document.get("worktree") != str(shared_wt)
+        or not isinstance(document.get("repo_identity"), dict)
+        or not all(isinstance(key, str) and isinstance(value, str) for key, value in document["repo_identity"].items())
+        or not isinstance(document.get("revision"), str)
+        or not re.fullmatch(r"[0-9a-f]{40,64}", document["revision"])
+        or not isinstance(document.get("untracked"), list)
+        or not all(isinstance(path, str) for path in document["untracked"])
+    ):
+        return None
+    changes = _LocalChanges(document["revision"], patch, tuple(Path(path) for path in document["untracked"]))
+    return _SharedRecord(document["repo_identity"], changes)
+
+
+def _create_shared_worktree(cfg: ConfirmConfig) -> _SharedWorktree:
+    """Create the target's single shared read-only worktree from the source checkout."""
+    repo = str(Path(cfg.repo_dir).absolute())
+    repo_identity = _repo_cache_identity(cfg)
+    sentinel = Finding({"id": cfg.name}, cfg.ws.work_dir(cfg.name).absolute() / "confirmation")
+    base_wt = _shared_worktree_base(cfg)
+    captured: list[_LocalChanges] = []
+    try:
+        path_str, cleanup = _setup_worktree(cfg, sentinel, repo, base_wt=base_wt, label=cfg.name, captured=captured)
+    except ConfirmationFailed:
+        raise
+    except Exception as exc:
+        raise ConfirmationFailed(f"{cfg.name}: worktree isolation failed: {exc}") from exc
+    wt_path = Path(path_str)
+    try:
+        if repo_identity not in _repo_cache_identities(cfg):
+            raise ConfirmationFailed(f"{cfg.name}: inputs changed while preparing the confirmation snapshot; retry")
+        if captured:
+            _save_shared_record(wt_path, _SharedRecord(repo_identity, captured[0]))
     except BaseException:
         cleanup()
         raise
+    _log(f"  [{cfg.name}] created shared read-only worktree: {wt_path}")
+    return _SharedWorktree(path=wt_path, repo_identity=repo_identity)
+
+
+def _setup_worktree_from_shared(
+    cfg: ConfirmConfig,
+    f: Finding,
+    shared_wt: Path,
+    source_repo: str,
+) -> tuple[str, Callable[[], None]]:
+    """Create a per-finding writable worktree directly from the shared read-only worktree."""
+    git_root, is_snapshot = _worktree_git_root(cfg, shared_wt, source_repo)
+    base_wt = f.fdir.absolute() / "worktree"
+    record = _load_shared_record(shared_wt)
+    if record is None:
+        _log(f"  WARNING: {f.id}: no snapshot record for {shared_wt}; copying its current state")
+    if is_snapshot:
+        store_env = clean_git_environment()
+        if record is not None:
+            commit = record.changes.revision
+        else:
+            head = subprocess.run(
+                ["git", "-C", str(shared_wt), "rev-parse", "HEAD"],
+                env=store_env,
+                capture_output=True,
+                text=True,
+            )
+            if head.returncode != 0:
+                raise ConfirmationFailed(f"{f.id}: could not resolve shared worktree commit: {head.stderr.strip()}")
+            commit = head.stdout.strip()
+        wt = _add_worktree(cfg, f.id, base_wt, git_root, store_env, commit)
+        return str(wt), _retained_worktree_cleanup(git_root, wt, f.id, store_env)
+
+    shared_env = _dispatcher_git_env(shared_wt)
+    root_env = _dispatcher_git_env(git_root)
+    if record is not None:
+        # Rebuild exactly the snapshot the shared worktree started from, so a
+        # read-only turn's stray edits there never reach a writable worktree.
+        return _materialize_git_worktree(
+            cfg,
+            f.id,
+            shared_wt,
+            shared_env,
+            git_root,
+            root_env,
+            base_wt,
+            record.changes.revision,
+            log_local_changes=False,
+            changes=record.changes,
+        )
+    head = subprocess.run(
+        ["git", "-C", str(shared_wt), "rev-parse", "HEAD"],
+        env=shared_env,
+        capture_output=True,
+        text=True,
+    )
+    if head.returncode != 0:
+        raise ConfirmationFailed(f"{f.id}: could not resolve shared worktree commit: {head.stderr.strip()}")
+    return _materialize_git_worktree(
+        cfg,
+        f.id,
+        shared_wt,
+        shared_env,
+        git_root,
+        root_env,
+        base_wt,
+        head.stdout.strip(),
+        log_local_changes=False,
+    )
+
+
+def _new_finding_lease(cfg: ConfirmConfig, f: Finding) -> _FindingLease:
+    source_repo = str(Path(cfg.repo_dir).absolute()) if cfg.repo_dir else ""
+    if cfg.worktree and source_repo and not cfg.dry_run:
+        shared = cfg.acquire_shared_worktree()
+        fingerprint = _verdict_fingerprint(cfg, f, repo_override=shared.repo_identity)
+        return _FindingLease(
+            f.fdir.absolute(),
+            str(shared.path),
+            lambda: None,
+            source_repo=source_repo,
+            fingerprint=fingerprint,
+            state_path=_lease_file(f),
+            has_worktree=False,
+            shared_worktree=True,
+            shared_worktree_path=str(shared.path),
+        )
+    fingerprint = _verdict_fingerprint(cfg, f)
     return _FindingLease(
         f.fdir.absolute(),
-        repo,
-        cleanup,
-        source_repo=str(Path(cfg.repo_dir).absolute()) if cfg.repo_dir else "",
+        source_repo,
+        lambda: None,
+        source_repo=source_repo,
         fingerprint=fingerprint,
         state_path=_lease_file(f),
+        has_worktree=False,
+        shared_worktree=False,
     )
+
+
+def _ensure_worktree(cfg: ConfirmConfig, f: Finding, lease: _FindingLease) -> str:
+    """Provision the finding's isolated writable worktree on demand when writes are needed."""
+    if lease.has_worktree or not cfg.worktree or cfg.dry_run or not cfg.repo_dir:
+        return lease.repo_for_agent
+    if lease.shared_worktree:
+        try:
+            repo, cleanup = _setup_worktree_from_shared(cfg, f, Path(lease.repo_for_agent), lease.source_repo)
+        except ConfirmationFailed:
+            raise
+        except Exception as exc:
+            raise ConfirmationFailed(f"{f.id}: worktree isolation failed: {exc}") from exc
+    else:
+        repo, cleanup = setup_repo(cfg, f)
+        try:
+            if not _matches_verdict_fingerprint(cfg, f, lease.fingerprint):
+                raise ConfirmationFailed(f"{f.id}: inputs changed while preparing the confirmation snapshot; retry")
+        except BaseException:
+            cleanup()
+            raise
+    lease.repo_for_agent = repo
+    lease.cleanup = cleanup
+    lease.has_worktree = True
+    lease.shared_worktree = False
+    _log(f"  [{f.id}] created isolated worktree on demand: {repo}")
+    return repo
 
 
 def _nested_worktree_names(path: Path) -> bytes | None:
@@ -1555,14 +2106,18 @@ def _snapshot_source(cfg: ConfirmConfig, repo: str) -> str:
 
 
 def _add_worktree(
-    cfg: ConfirmConfig, f: Finding, root: Path, git_env: dict[str, str] | None, revision: str = "HEAD"
+    cfg: ConfirmConfig,
+    label: str,
+    base_wt: Path,
+    root: Path,
+    git_env: dict[str, str] | None,
+    revision: str = "HEAD",
 ) -> Path:
-    base_wt = f.fdir.absolute() / "worktree"
     try:
         base_wt.parent.resolve().relative_to(cfg.ws.work_dir(cfg.name).resolve())
     except ValueError as exc:
-        raise ConfirmationFailed(f"{f.id}: worktree destination escapes the confirmation output") from exc
-    wt = _prepare_worktree_destination(root, git_env, base_wt, f)
+        raise ConfirmationFailed(f"{label}: worktree destination escapes the confirmation output") from exc
+    wt = _prepare_worktree_destination(root, git_env, base_wt, label)
 
     try:
         subprocess.run(
@@ -1573,19 +2128,113 @@ def _add_worktree(
             text=True,
         )
     except subprocess.CalledProcessError as e:
-        raise ConfirmationFailed(f"{f.id}: worktree isolation failed: {e.stderr.strip()[:200]}") from e
+        raise ConfirmationFailed(f"{label}: worktree isolation failed: {e.stderr.strip()[:200]}") from e
     return wt
 
 
-def _setup_worktree(cfg: ConfirmConfig, f: Finding, repo: str) -> tuple[str, Callable[[], None]]:
-    """Per-finding detached git worktree with the launch dir's local changes copied
-    in. Raises on any failure; the finding then remains uncached and retryable."""
+def _materialize_git_worktree(
+    cfg: ConfirmConfig,
+    label: str,
+    source_tree: Path,
+    source_env: dict[str, str] | None,
+    git_root: Path,
+    root_env: dict[str, str] | None,
+    base_wt: Path,
+    revision: str = "HEAD",
+    *,
+    log_local_changes: bool = True,
+    changes: _LocalChanges | None = None,
+    captured: list[_LocalChanges] | None = None,
+) -> tuple[str, Callable[[], None]]:
+    """Create a detached worktree of *git_root* at *revision* with local changes from *source_tree*.
+
+    With *changes*, apply that recorded patch and copy its recorded untracked
+    paths from *source_tree* instead of inspecting *source_tree* again. With
+    *captured*, append the changes this worktree received."""
+    if changes is None:
+        # Ignore only this dispatcher's own output. Every other tracked or
+        # untracked change is copied into the isolated worktree below.
+        pathspec, untracked_paths = _worktree_inputs(cfg, source_tree, source_env)
+        dirty = subprocess.run(
+            ["git", "-C", str(source_tree), "status", "--porcelain", "--untracked-files=all", *pathspec],
+            env=source_env,
+            capture_output=True,
+            text=True,
+        )
+        if dirty.returncode != 0:
+            raise ConfirmationFailed(f"{label}: could not inspect repository state: {dirty.stderr.strip()}")
+        diff = subprocess.run(
+            ["git", "-C", str(source_tree), "diff", "--binary", "HEAD", *pathspec],
+            env=source_env,
+            capture_output=True,
+        )
+        if diff.returncode != 0:
+            raise ConfirmationFailed(f"{label}: could not snapshot local repository changes")
+        patch, has_local_changes = diff.stdout, bool(dirty.stdout.strip())
+    else:
+        patch, untracked_paths = changes.patch, list(changes.untracked)
+        has_local_changes = bool(patch or untracked_paths)
+    wt = _add_worktree(cfg, label, base_wt, git_root, root_env, revision)
+
+    try:
+        if patch:
+            applied = subprocess.run(
+                ["git", "-C", str(wt), "apply", "--binary", "-"],
+                env=_dispatcher_git_env(wt),
+                input=patch,
+                capture_output=True,
+            )
+            if applied.returncode != 0:
+                raise ConfirmationFailed(
+                    f"{label}: could not apply tracked local changes to isolated worktree: "
+                    f"{applied.stderr.decode(errors='replace').strip()[:200]}"
+                )
+        _copy_untracked_paths(source_tree, wt, untracked_paths)
+        if captured is not None:
+            head = subprocess.run(
+                ["git", "-C", str(wt), "rev-parse", "HEAD"],
+                env=_dispatcher_git_env(wt),
+                capture_output=True,
+                text=True,
+            )
+            if head.returncode != 0:
+                raise ConfirmationFailed(f"{label}: could not resolve isolated worktree commit")
+            captured.append(_LocalChanges(head.stdout.strip(), patch, tuple(untracked_paths)))
+    except Exception:
+        subprocess.run(
+            ["git", "-C", str(git_root), "worktree", "remove", "--force", str(wt)],
+            env=root_env,
+            capture_output=True,
+        )
+        raise
+
+    if log_local_changes and has_local_changes:
+        _log(f"  [{label}] copied tracked/untracked local changes into isolated worktree")
+
+    return str(wt), _retained_worktree_cleanup(git_root, wt, label, _dispatcher_git_env(git_root))
+
+
+def _setup_worktree(
+    cfg: ConfirmConfig,
+    f: Finding,
+    repo: str,
+    *,
+    base_wt: Path | None = None,
+    label: str | None = None,
+    captured: list[_LocalChanges] | None = None,
+) -> tuple[str, Callable[[], None]]:
+    """Detached git worktree with the launch dir's local changes copied in.
+    Raises on any failure; the finding then remains uncached and retryable."""
+    wt_label = label or f.id
+    destination = base_wt if base_wt is not None else f.fdir.absolute() / "worktree"
     if not _isolates_from_repository(repo):
         store_env = clean_git_environment()
         commit = _snapshot_source(cfg, repo)
-        wt = _add_worktree(cfg, f, _snapshot_repo(cfg), store_env, commit)
-        _log(f"  [{f.id}] source is not part of a Git commit; isolated worktree made from a snapshot of it")
-        return str(wt), _retained_worktree_cleanup(_snapshot_repo(cfg), wt, f.id, store_env)
+        wt = _add_worktree(cfg, wt_label, destination, _snapshot_repo(cfg), store_env, commit)
+        if captured is not None:
+            captured.append(_LocalChanges(commit, b"", ()))
+        _log(f"  [{wt_label}] source is not part of a Git commit; isolated worktree made from a snapshot of it")
+        return str(wt), _retained_worktree_cleanup(_snapshot_repo(cfg), wt, wt_label, store_env)
 
     git_env = _dispatcher_git_env(repo)
     probe = subprocess.run(
@@ -1595,57 +2244,14 @@ def _setup_worktree(cfg: ConfirmConfig, f: Finding, repo: str) -> tuple[str, Cal
         text=True,
     )
     if probe.returncode != 0 or probe.stdout.strip() != "true":
-        raise ConfirmationFailed(f"{f.id}: worktree isolation requested but {repo!r} is not a git checkout")
+        raise ConfirmationFailed(f"{wt_label}: worktree isolation requested but {repo!r} is not a git checkout")
     root_result = subprocess.run(
         ["git", "-C", repo, "rev-parse", "--show-toplevel"], env=git_env, capture_output=True, text=True
     )
     if root_result.returncode != 0:
-        raise ConfirmationFailed(f"{f.id}: could not resolve repository root: {root_result.stderr.strip()}")
+        raise ConfirmationFailed(f"{wt_label}: could not resolve repository root: {root_result.stderr.strip()}")
     root = Path(root_result.stdout.strip()).resolve()
-    # Ignore only this dispatcher's own output. Every other tracked or
-    # untracked change is copied into the isolated worktree below.
-    pathspec, untracked_paths = _worktree_inputs(cfg, root, git_env)
-    dirty = subprocess.run(
-        ["git", "-C", str(root), "status", "--porcelain", "--untracked-files=all", *pathspec],
-        env=git_env,
-        capture_output=True,
-        text=True,
-    )
-    if dirty.returncode != 0:
-        raise ConfirmationFailed(f"{f.id}: could not inspect repository state: {dirty.stderr.strip()}")
-    patch = subprocess.run(
-        ["git", "-C", str(root), "diff", "--binary", "HEAD", *pathspec], env=git_env, capture_output=True
-    )
-    if patch.returncode != 0:
-        raise ConfirmationFailed(f"{f.id}: could not snapshot local repository changes")
-    wt = _add_worktree(cfg, f, root, git_env)
-
-    try:
-        if patch.stdout:
-            applied = subprocess.run(
-                ["git", "-C", str(wt), "apply", "--binary", "-"],
-                env=git_env,
-                input=patch.stdout,
-                capture_output=True,
-            )
-            if applied.returncode != 0:
-                raise ConfirmationFailed(
-                    f"{f.id}: could not apply tracked local changes to isolated worktree: "
-                    f"{applied.stderr.decode(errors='replace').strip()[:200]}"
-                )
-        _copy_untracked_paths(root, wt, untracked_paths)
-    except Exception:
-        subprocess.run(
-            ["git", "-C", str(root), "worktree", "remove", "--force", str(wt)],
-            env=git_env,
-            capture_output=True,
-        )
-        raise
-
-    if dirty.stdout.strip():
-        _log(f"  [{f.id}] copied tracked/untracked local changes into isolated worktree")
-
-    return str(wt), _retained_worktree_cleanup(root, wt, f.id, _dispatcher_git_env(root))
+    return _materialize_git_worktree(cfg, wt_label, root, git_env, root, git_env, destination, captured=captured)
 
 
 def _worktree_candidates(base: Path) -> list[Path]:
@@ -1656,9 +2262,9 @@ def _worktree_candidates(base: Path) -> list[Path]:
     return deterministic + randomised
 
 
-def _remove_stale_worktree(root: Path, git_env: dict[str, str] | None, wt: Path, f: Finding) -> OSError | None:
+def _remove_stale_worktree(root: Path, git_env: dict[str, str] | None, wt: Path, label: str) -> OSError | None:
     if wt.is_symlink():
-        raise ConfirmationFailed(f"{f.id}: refusing stale worktree symlink")
+        raise ConfirmationFailed(f"{label}: refusing stale worktree symlink")
     # Target only this dispatcher-owned path. Avoid global `worktree prune`,
     # which can affect unrelated user worktrees.
     subprocess.run(
@@ -1678,32 +2284,32 @@ def _remove_stale_worktree(root: Path, git_env: dict[str, str] | None, wt: Path,
     return None
 
 
-def _prepare_worktree_destination(root: Path, git_env: dict[str, str] | None, base_wt: Path, f: Finding) -> Path:
+def _prepare_worktree_destination(root: Path, git_env: dict[str, str] | None, base_wt: Path, label: str) -> Path:
     base_wt.parent.mkdir(parents=True, exist_ok=True)
     candidates = _worktree_candidates(base_wt)
     failures: list[str] = []
     for index, wt in enumerate(candidates):
-        failure = _remove_stale_worktree(root, git_env, wt, f)
+        failure = _remove_stale_worktree(root, git_env, wt, label)
         if failure is None:
             if index > 0:
                 try:
-                    _log(f"  WARNING: {f.id}: using alternate isolated worktree {wt} after stale cleanup failure")
+                    _log(f"  WARNING: {label}: using alternate isolated worktree {wt} after stale cleanup failure")
                 except OSError:
                     print(
-                        f"  WARNING: {f.id}: using alternate isolated worktree {wt} after stale cleanup failure",
+                        f"  WARNING: {label}: using alternate isolated worktree {wt} after stale cleanup failure",
                         flush=True,
                     )
             return wt
         failures.append(f"{wt}: {failure}")
         next_wt = candidates[index + 1] if index + 1 < len(candidates) else None
         if next_wt is not None:
-            message = f"{f.id}: could not remove stale isolated worktree {wt}: {failure}; trying {next_wt}"
+            message = f"{label}: could not remove stale isolated worktree {wt}: {failure}; trying {next_wt}"
             try:
                 _log(f"  WARNING: {message}")
             except OSError:
                 print(f"  WARNING: {message}", flush=True)
     raise ConfirmationFailed(
-        f"{f.id}: could not prepare an isolated worktree after stale cleanup failures: {failures[0]}"
+        f"{label}: could not prepare an isolated worktree after stale cleanup failures: {failures[0]}"
     )
 
 
@@ -1947,8 +2553,10 @@ def _settle_issue_proposal(
         if fix is not None:
             _close_issue_evidence(cfg, f, lease)
         return ""
-    worker_log = f.fdir / f"turn{worker_turn:02d}_A.log"
+    worker_log = _turn_log_path(f, "A", worker_turn, lease)
     session = worker_log.with_suffix(".resume.json")
+    if not (session.is_file() and not session.is_symlink()):
+        session = (f.fdir / f"turn{worker_turn:02d}_A.log").with_suffix(".resume.json")
     worker_cwd = lease.turn_cwds.get((worker_turn, "A"))
     if fix is None:
         resumable = worker_cwd is not None and session.is_file() and not session.is_symlink()
@@ -2050,12 +2658,37 @@ def _compose_evidence(initial: str, defenses: list[str]) -> str:
     return body
 
 
-def _debate_entry(f: Finding, role: str, turn_no: int, label: str, verdict: str | None) -> str:
+def _turn_log_path(f: Finding, role: str, turn_no: int, lease: _FindingLease | None = None) -> Path:
+    if lease is not None and (turn_no, role) in lease.worktree_turns:
+        wt_log = f.fdir / f"turn{turn_no:02d}_{role}-worktree.log"
+        if not wt_log.is_symlink():
+            return wt_log
+    return f.fdir / f"turn{turn_no:02d}_{role}.log"
+
+
+def _turn_repo(role: str, turn_no: int, lease: _FindingLease) -> str:
+    """Return the stable repo path originally bound to *(turn_no, role)*."""
+    key = (turn_no, role)
+    repo = lease.turn_repos.get(key)
+    if repo is None:
+        repo = lease.repo_for_agent
+        lease.turn_repos[key] = repo
+    return repo
+
+
+def _debate_entry(
+    f: Finding,
+    role: str,
+    turn_no: int,
+    label: str,
+    verdict: str | None,
+    lease: _FindingLease | None = None,
+) -> str:
     """One debate-index line: the verdict + a pointer to the turn's full log. The
     full agent output is NOT inlined — inlining every prior turn made the next
     turn's prompt exceed the agent's input limit (codex rejects >1 MiB); the
     agent reads the linked logs itself instead."""
-    log = f.fdir / f"turn{turn_no:02d}_{role}.log"
+    log = _turn_log_path(f, role, turn_no, lease)
     return f"\n## {label} — VERDICT: {verdict or '(none)'}\nFull turn log (read it for the full argument): {log}\n"
 
 
@@ -2096,7 +2729,6 @@ def run_finding(cfg: ConfirmConfig, f: Finding, *, _lease: _FindingLease | None 
                 _restore_issue_evidence(cfg, f, lease.issue_fix.evidence)
             if lease.verdict_fix is not None:
                 _restore_issue_evidence(cfg, f, lease.verdict_fix.evidence)
-            repo_for_agent = lease.repo_for_agent
             turn = 1
 
             def prepare_pending(previous_turn: int, previous_role: str = "A") -> int:
@@ -2147,9 +2779,9 @@ def run_finding(cfg: ConfirmConfig, f: Finding, *, _lease: _FindingLease | None 
                         prompt_repair_draft_retry(
                             cfg,
                             f,
-                            repo_for_agent,
+                            _turn_repo("A-repair", correction_turn, lease),
                             warning,
-                            f.fdir / f"turn{previous_turn:02d}_{previous_role}.log",
+                            _turn_log_path(f, previous_role, previous_turn, lease),
                         ),
                         original,
                     )
@@ -2217,13 +2849,14 @@ def run_finding(cfg: ConfirmConfig, f: Finding, *, _lease: _FindingLease | None 
                         correction_turn,
                         "A (repair-draft correction)",
                         repair.verdict,
+                        lease,
                     )
                 )
                 return correction_turn
 
         # Turn 1 — Reproducer (neutral): investigate + reproduce.
         a_turn = 1  # the latest A turn: the worker session that owns issue.json
-        a_prompt = prompt_reproduce(cfg, f, repo_for_agent)
+        a_prompt = prompt_reproduce(cfg, f, _turn_repo("A", 1, lease))
         a_cwd = _fresh_turn_cwd(f, "A", 1, lease)
         a_verdict, a_text = _run_verdict_turn(
             cfg,
@@ -2237,7 +2870,7 @@ def run_finding(cfg: ConfirmConfig, f: Finding, *, _lease: _FindingLease | None 
         debate.write_text(
             f"# Debate: {f.id}\n\nThis is an INDEX of the debate. Each entry links the turn's "
             f"full agent log — open the logs you need; they are not inlined here.\n"
-            + _debate_entry(f, "A", 1, "A (turn 1 — reproduce)", a_verdict)
+            + _debate_entry(f, "A", 1, "A (turn 1 — reproduce)", a_verdict, lease)
         )
         _validate_turn_output(f, a_verdict, a_text)
         assert a_verdict is not None
@@ -2262,7 +2895,7 @@ def run_finding(cfg: ConfirmConfig, f: Finding, *, _lease: _FindingLease | None 
         defenses: list[str] = []
         for rnd in range(1, cfg.rounds + 1):
             turn += 1
-            b_prompt = prompt_challenge(cfg, f, repo_for_agent, str(debate))
+            b_prompt = prompt_challenge(cfg, f, _turn_repo("B", turn, lease), str(debate))
             b_cwd = _fresh_turn_cwd(f, "B", turn, lease)
             b_verdict, b_text = _run_verdict_turn(
                 cfg,
@@ -2273,7 +2906,7 @@ def run_finding(cfg: ConfirmConfig, f: Finding, *, _lease: _FindingLease | None 
                 cwd=b_cwd,
                 lease=lease,
             )
-            debate.write_text(debate.read_text() + _debate_entry(f, "B", turn, f"B (round {rnd})", b_verdict))
+            debate.write_text(debate.read_text() + _debate_entry(f, "B", turn, f"B (round {rnd})", b_verdict, lease))
             _validate_turn_output(f, b_verdict, b_text)
             assert b_verdict is not None
             if b_verdict != "PENDING REPAIR" and b_verdict == a_verdict:
@@ -2297,7 +2930,7 @@ def run_finding(cfg: ConfirmConfig, f: Finding, *, _lease: _FindingLease | None 
                     worker_turn=a_turn,
                 )
             turn += 1
-            defend_prompt = prompt_defend(cfg, f, repo_for_agent, str(debate))
+            defend_prompt = prompt_defend(cfg, f, _turn_repo("A", turn, lease), str(debate))
             defend_cwd = _fresh_turn_cwd(f, "A", turn, lease)
             a_verdict, a_text = _run_verdict_turn(
                 cfg,
@@ -2308,7 +2941,7 @@ def run_finding(cfg: ConfirmConfig, f: Finding, *, _lease: _FindingLease | None 
                 cwd=defend_cwd,
                 lease=lease,
             )
-            debate.write_text(debate.read_text() + _debate_entry(f, "A", turn, f"A (round {rnd})", a_verdict))
+            debate.write_text(debate.read_text() + _debate_entry(f, "A", turn, f"A (round {rnd})", a_verdict, lease))
             _validate_turn_output(f, a_verdict, a_text)
             assert a_verdict is not None
             if a_verdict != "PENDING REPAIR" and a_verdict == b_verdict:
@@ -2527,6 +3160,7 @@ def _prompt_sources() -> dict[str, str]:
         "repair-draft-retry.md",
         "issue-fix.md",
         "verdict-fix.md",
+        "worktree-ready.md",
     ):
         path = root / name
         result[name] = path.read_text() if path.is_file() else ""
@@ -2590,8 +3224,8 @@ def _fingerprint_finding_data(f: Finding) -> dict[str, Any]:
     return {key: value for key, value in f.data.items() if key != "persistent_record"}
 
 
-def _verdict_fingerprint(cfg: ConfirmConfig, f: Finding) -> str:
-    return next(_verdict_fingerprints(cfg, f))
+def _verdict_fingerprint(cfg: ConfirmConfig, f: Finding, *, repo_override: dict[str, str] | None = None) -> str:
+    return next(_verdict_fingerprints(cfg, f, repo_override=repo_override))
 
 
 def _matches_verdict_fingerprint(cfg: ConfirmConfig, f: Finding, stored: object) -> bool:
@@ -2599,7 +3233,12 @@ def _matches_verdict_fingerprint(cfg: ConfirmConfig, f: Finding, stored: object)
     return isinstance(stored, str) and stored in _verdict_fingerprints(cfg, f)
 
 
-def _verdict_fingerprints(cfg: ConfirmConfig, f: Finding) -> Iterator[str]:
+def _verdict_fingerprints(
+    cfg: ConfirmConfig,
+    f: Finding,
+    *,
+    repo_override: dict[str, str] | None = None,
+) -> Iterator[str]:
     """Yield the verdict fingerprint, then the legacy forms of the same inputs."""
     confirmation_identity: Any
     if cfg.repair_round is None:
@@ -2628,11 +3267,14 @@ def _verdict_fingerprints(cfg: ConfirmConfig, f: Finding) -> Iterator[str]:
         **_worker_notes_identity(),
         **_rules_identity(),
     }
-    for repo in _repo_cache_identities(cfg):
+    repos = (repo_override,) if repo_override is not None else _repo_cache_identities(cfg)
+    for repo in repos:
         yield _digest({**identity, "repo": repo})
-        # Earlier accepted verdicts already passed without a format correction.
-        legacy = {key: value for key, value in prompts.items() if key != "verdict-fix.md"}
-        yield _digest({**identity, "repo": repo, "prompts": legacy})
+        # Earlier accepted verdicts already passed without format-correction or lazy-worktree prompts.
+        for excluded in (("verdict-fix.md",), ("worktree-ready.md",), ("verdict-fix.md", "worktree-ready.md")):
+            legacy = {key: value for key, value in prompts.items() if key not in excluded}
+            if legacy != prompts:
+                yield _digest({**identity, "repo": repo, "prompts": legacy})
 
 
 def _rr_field_text(text: str, key: str) -> list[str]:
@@ -4261,6 +4903,7 @@ def _run_consolidate_agent(
             model=cfg.model,
             effort=cfg.effort,
             codex_profile=cfg.codex_profile,
+            agy_project=cfg.agy_project,
             policy_retries=cfg.policy_retries,
             transient_resumes=cfg.transient_resumes,
             policy_state=policy_state,

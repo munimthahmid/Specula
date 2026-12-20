@@ -10,7 +10,7 @@ Install the [Pi CLI](https://github.com/earendil-works/pi/tree/main/packages/cod
 
 ## Models and accounts
 
-Pi also reads `PI_MODEL` and `PI_EFFORT`. Model names take Pi's `provider/model` form, for example `--model=PROVIDER/MODEL`. Pi calls the effort the thinking level.
+Specular's Pi adapter also reads `PI_MODEL` and `PI_EFFORT`. Model names take Pi's `provider/model` form, for example `--model=PROVIDER/MODEL`. Pi calls the effort the thinking level.
 
 ## Sandbox
 

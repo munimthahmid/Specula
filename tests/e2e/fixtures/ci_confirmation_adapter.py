@@ -221,8 +221,8 @@ else:
     if repo:
         repo_file.write_text(repo[1])
     repo_path = Path(repo_file.read_text())
+    assert (repo_path / "logic.txt").is_file()
     assert repo_path.resolve() != (run / "footest/source").resolve()
-    (repo_path / "worker.txt").write_text(name)
     if name == "CR-2" and (Path(__file__).parent / "fail-confirmation").exists():
         log.write_text("Interrupted fixture confirmation.\n")
         raise SystemExit(9)

@@ -12,6 +12,7 @@ from pathlib import Path
 from unittest import mock
 
 from specular.agent_config import PHASES
+from specular.ci_identity import check_key
 from specular.ci_phase import IncrementalPhase
 from specular.ci_workflow import CIPipeline, failure_result
 from specular.phaselib import Workspace
@@ -40,6 +41,32 @@ class CIOptions(unittest.TestCase):
             },
         }
         self.config.write_text(json.dumps(self.document))
+
+    def test_ci_reuse_key_accounts_for_the_effective_agy_project(self) -> None:
+        def key(*args: str, project_env: str = "") -> str:
+            with mock.patch.dict(os.environ, {"AGY_PROJECT": project_env}):
+                pipeline = CIPipeline()
+                self.assertIsNone(pipeline.parse_args(["--incremental", self.ci_flag, *args]))
+                result = check_key(pipeline, "fixture guidance")
+            assert result is not None
+            return result
+
+        agy = ("--agent=agy", "--model=fixture")
+        self.assertEqual(key(*agy, "--agy-project=team-a", project_env="ignored"), key(*agy, project_env="team-a"))
+        self.assertEqual(key(*agy, "--agy-project=", project_env="ignored"), key(*agy))
+        self.assertNotEqual(key(*agy, project_env="team-a"), key(*agy, project_env="team-b"))
+        self.assertNotEqual(key(*agy), key(*agy, project_env="team-a"))
+
+        profiles = self.document["profiles"]
+        assert isinstance(profiles, dict)
+        profiles["confirmation"] = {"agent": "agy", "model": "fixture", "effort": "low"}
+        self.document["phases"] = {"confirm": "confirmation"}
+        self.config.write_text(json.dumps(self.document))
+        config = f"--agent-config={self.config}"
+        self.assertNotEqual(key(config, project_env="team-a"), key(config, project_env="team-b"))
+
+        codex = ("--agent=codex", "--model=fixture")
+        self.assertEqual(key(*codex, project_env="team-a"), key(*codex, "--agy-project=ignored", project_env="team-b"))
 
     def test_oneshot_and_initialization_keep_the_classification_summary_setting(self) -> None:
         for pipeline in (Pipeline(), CIPipeline()):

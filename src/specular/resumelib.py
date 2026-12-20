@@ -517,7 +517,7 @@ def _validate_entry(entry: dict[str, Any], path: Path, label: str) -> None:
     if not isinstance(entry.get("policy_fresh_pending", False), bool):
         raise ResumeError(f"invalid {label} policy_fresh_pending in {path}")
     retry_reason = entry.get("retry_reason", "fresh")
-    if retry_reason not in {"fresh", "manual", "policy", "transient", "rate_limit"}:
+    if retry_reason not in {"fresh", "manual", "policy", "transient", "stall", "rate_limit"}:
         raise ResumeError(f"invalid {label} retry_reason in {path}")
 
 

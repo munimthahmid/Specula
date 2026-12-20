@@ -184,6 +184,107 @@ class GitHubEvents(unittest.TestCase):
         self.assertEqual(pushed.returncode, 0, pushed.stdout + pushed.stderr)
         self.assertEqual(self.calls(), 2)
 
+    def _agy_fixture_path(self) -> str:
+        # Reuse the deterministic phase fixture, not a live Antigravity account.
+        adapter = self.fixture.adapter.with_name("agy.sh")
+        adapter.write_text(f'#!/bin/sh\nexec "$(dirname "$0")/{self.fixture.adapter.name}" "$@"\n')
+        adapter.chmod(0o755)
+        skill = self.root / "skills/incremental-modeling/SKILL.md"
+        skill.parent.mkdir(parents=True)
+        skill.write_text("---\nname: incremental-modeling\ndescription: Fixture skill.\n---\n")
+        bindir = self.fixture.work / "stub-agy"
+        bindir.mkdir()
+        agy = bindir / "agy"
+        agy.write_text("#!/bin/sh\nexit 1\n")  # No quota report is available.
+        agy.chmod(0o755)
+        return f"{bindir}{os.pathsep}{os.environ.get('PATH', os.defpath)}"
+
+    def test_changed_agy_project_does_not_reuse_pr_result(self) -> None:
+        self.prepare_pr()
+        path = self._agy_fixture_path()
+        options = ("--agent=agy", "--model=fixture-model")
+        checked, _ = self.open_pr(
+            *options, "--agy-project=team-a", model=None, extra_env={"PATH": path, "AGY_PROJECT": "ignored"}
+        )
+        self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
+        self.assertEqual(self.calls(), 1)
+        args = Path(f"{self.fixture.adapter}.incremental.args")
+        self.assertIn("--agy-project=team-a", args.read_text().splitlines())
+
+        same, reports = self.open_pr(*options, model=None, extra_env={"PATH": path, "AGY_PROJECT": "team-a"})
+        self.assertEqual(same.returncode, 0, same.stdout + same.stderr)
+        self.assertIn("reused candidate result", (reports / "summary.md").read_text())
+        self.assertEqual(self.calls(), 1)
+
+        different, reports = self.open_pr(
+            *options, "--agy-project=team-b", model=None, extra_env={"PATH": path, "AGY_PROJECT": "ignored"}
+        )
+        self.assertEqual(different.returncode, 0, different.stdout + different.stderr)
+        self.assertIn("candidate checked", (reports / "summary.md").read_text())
+        self.assertEqual(self.calls(), 2)
+        self.assertIn("--agy-project=team-b", args.read_text().splitlines())
+
+        self.squash()
+        inherited, reports = self.event(
+            "push",
+            {"ref": "refs/heads/trunk", "after": self.fixture.git("rev-parse", "HEAD")},
+            *options,
+            model=None,
+            extra_env={"PATH": path, "AGY_PROJECT": "team-b"},
+        )
+        self.assertEqual(inherited.returncode, 0, inherited.stdout + inherited.stderr)
+        self.assertIn("inherited PR result", (reports / "summary.md").read_text())
+        self.assertEqual(self.calls(), 2)
+
+    def test_agy_resume_preserves_default_and_does_not_cache_unknown_legacy_project(self) -> None:
+        self.prepare_pr()
+        path = self._agy_fixture_path()
+        fail = Path(f"{self.fixture.adapter}.fail")
+        options = ("--agent=agy", "--model=fixture-model")
+        args = Path(f"{self.fixture.adapter}.incremental.args")
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy):
+                if legacy:
+                    self.fixture.git("checkout", "-q", "feature")
+                    self.fixture.change_source("Separate update for the legacy resume\n")
+                    self.fixture.git("checkout", "-q", "trunk")
+                fail.touch()
+                try:
+                    failed, reports = self.open_pr(
+                        *options,
+                        "--agy-project=old-project" if legacy else "--agy-project=",
+                        model=None,
+                        extra_env={"PATH": path, "AGY_PROJECT": "team-a"},
+                    )
+                finally:
+                    fail.unlink()
+                self.assertNotEqual(failed.returncode, 0)
+                self.assertIn("**Resume run ID**", (reports / "summary.md").read_text())
+                run = self.fixture.latest()
+                saved = resumelib.load_configuration(run)
+                if legacy:
+                    saved.pop("agy_project")
+                    resumelib.save_configuration(run, saved)
+                else:
+                    self.assertEqual(saved.get("agy_project"), "")
+
+                resumed, _ = self.event(
+                    "workflow_dispatch",
+                    {},
+                    f"--resume-run-id={run.name}",
+                    model=None,
+                    extra_env={"PATH": path, "AGY_PROJECT": "team-b"},
+                )
+                self.assertEqual(resumed.returncode, 0, resumed.stdout + resumed.stderr)
+                result = json.loads((run / "ci-result.json").read_text())
+                snapshot = CIStore(self.ci).snapshot(result["snapshot"])
+                if legacy:
+                    self.assertIn("--agy-project=team-b", args.read_text().splitlines())
+                    self.assertIsNone(snapshot["check_key"])
+                else:
+                    self.assertIn("--agy-project=", args.read_text().splitlines())
+                    self.assertIsNotNone(snapshot["check_key"])
+
     def test_multi_commit_rebase_merge_inherits_the_final_pr_model(self) -> None:
         base = self.fixture.git("rev-parse", "trunk")
         self.fixture.git("checkout", "-qb", "feature")

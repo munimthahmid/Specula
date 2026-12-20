@@ -203,6 +203,7 @@ Options:
   --agent=NAME           Agent adapter to use (default: claude-code; e.g., claude-code, codex, copilot-cli, cursor-cli, kiro-cli, opencode, pi, agy)
   --agent-config=PATH    JSON file selecting an agent/model profile per phase
   --claude-alias=NAME    Claude CLI profile (default: claude)
+  --agy-project=NAME     Antigravity CLI project name or ID (default: AGY_PROJECT; agy only)
 {CHECKER_HELP}
   --model=NAME           Model forwarded to every agent adapter
   --effort=LEVEL         Reasoning effort forwarded to every agent adapter
@@ -471,8 +472,10 @@ class Pipeline:
         # must survive into the child so it can clear those environment values.
         self.model: str | None = None
         self.effort: str | None = None
+        self.agy_project: str | None = None
         self._model_given = False
         self._effort_given = False
+        self._agy_project_given = False
         self.artifact = ""
         self._artifact_given = False
         self.findings_from: Path | None = None
@@ -668,6 +671,9 @@ class Pipeline:
             elif arg.startswith("--effort="):
                 self.effort = arg.split("=", 1)[1]
                 self._effort_given = True
+            elif arg.startswith("--agy-project="):
+                self.agy_project = arg.split("=", 1)[1]
+                self._agy_project_given = True
             elif arg.startswith("--artifact="):
                 self.artifact = arg.split("=", 1)[1]
                 self._artifact_given = True
@@ -1205,6 +1211,7 @@ class Pipeline:
     def _resume_configuration_document(self) -> dict[str, Any]:
         default = self._resumable_selection(self._agent_selection())
         routes = self._resumable_routes()
+        resolved_agy_project = self._resolved_agy_project()
         return {
             # Single-session runs use version 2, so Specular releases without single-session
             # orchestration refuse to resume them instead of continuing them as phased.
@@ -1218,6 +1225,7 @@ class Pipeline:
             ),
             "agent_config": str(self.agent_config_path) if self.agent_config_path is not None else None,
             "claude_alias": self.claude_alias,
+            **({"agy_project": resolved_agy_project} if resolved_agy_project is not None else {}),
             "policy_retries": self.policy_retries,
             "transient_resumes": self.transient_resumes,
             "max_parallel": self.max_parallel,
@@ -1406,6 +1414,18 @@ class Pipeline:
                 )
         else:
             self.claude_alias = alias
+
+        stored_agy_project = raw.get("agy_project")
+        if "agy_project" in raw and not isinstance(stored_agy_project, str):
+            raise resumelib.ResumeError("invalid stored agy_project")
+        if self._uses_agy():
+            if self._agy_project_given:
+                if not allow_overrides and self.agy_project != (stored_agy_project or ""):
+                    raise resumelib.ResumeError(
+                        f"this run uses Antigravity project {stored_agy_project!r}; pass --fresh-context to change it"
+                    )
+            elif stored_agy_project is not None:
+                self.agy_project = stored_agy_project
 
         confirmation_mode_overridden = self._confirm_legacy_given or self._confirm_debate_given
         for field, given, attr in (
@@ -1984,6 +2004,8 @@ class Pipeline:
         resource_rc = self._restore_run_resource_config()
         if resource_rc is not None:
             return fail(resource_rc)
+        # Save and launch with the same project, even when the saved choice is the CLI default.
+        self.agy_project = self._resolved_agy_project()
         self._write_run_meta()
         if self.fresh_context or not (self._attached_existing_run or ambient_existing_run):
             try:
@@ -2108,6 +2130,7 @@ class Pipeline:
             artifact_sha = _git_source_commit(Path(self.artifact))
         default_selection = self._agent_selection()
         model, effort = self._resolved_run_tuning(default_selection)
+        resolved_agy_project = self._resolved_agy_project()
         resume_configuration = self._resume_configuration_document()
         meta: dict[str, object] = {
             "cli_version": runtime.VERSION,
@@ -2128,6 +2151,7 @@ class Pipeline:
             "policy_retries": self.policy_retries,
             "transient_resumes": self.transient_resumes,
             "claude_alias": self.claude_alias,
+            **({"agy_project": resolved_agy_project} if resolved_agy_project is not None else {}),
             "artifact": self.artifact,
             "artifact_git_sha": artifact_sha,
             "byom": str(self.byom_path) if self.byom_path is not None else None,
@@ -2230,6 +2254,26 @@ class Pipeline:
         if effort == "default":
             effort = None
         return model, effort
+
+    def _uses_agy(self) -> bool:
+        if self.agent_routing is None and self._restored_routes is None:
+            return self.agent == "agy"
+        return any(
+            self._agent_selection(phase, fallback=fallback).agent == "agy"
+            for phase, fallback in self._route_specs().values()
+        )
+
+    def _resolved_agy_project(self) -> str | None:
+        # None means no agy route. An empty string explicitly selects the CLI default.
+        if not self._uses_agy():
+            return None
+        if self.agy_project is not None:
+            return self.agy_project
+        return os.environ.get("AGY_PROJECT", "")
+
+    def _agy_project_args(self, selection: AgentSelection) -> list[str]:
+        project = self._resolved_agy_project() if selection.agent == "agy" else None
+        return [f"--agy-project={project}"] if project is not None else []
 
     # ── utilities ──
     def extract_names(self) -> list[str]:
@@ -3592,6 +3636,7 @@ class Pipeline:
             f"--transient-resumes={self.transient_resumes}",
             f"--agent={selection.agent}",
             f"--claude-alias={self.claude_alias}",
+            *self._agy_project_args(selection),
             *self._model_effort_args(selection),
         ]
         if with_artifact and self._artifact_given and not self.keep_original:
@@ -3793,6 +3838,7 @@ class Pipeline:
             phase,
             f"--agent={selection.agent}",
             f"--claude-alias={self.claude_alias}",
+            *self._agy_project_args(selection),
             f"--policy-retries={self.policy_retries}",
             f"--transient-resumes={self.transient_resumes}",
             *self._model_effort_args(selection),
@@ -4484,6 +4530,10 @@ class Pipeline:
     def _selection_text(self, selection: AgentSelection) -> str:
         """An agent with the settings that apply to it; unknown values are left out."""
         details = [f"claude-alias={self.claude_alias}"] if selection.agent == "claude-code" else []
+        if selection.agent == "agy":
+            agy_project = self._resolved_agy_project()
+            if agy_project:
+                details.append(f"agy-project={agy_project}")
         for key, value in (
             ("model", selection.model),
             ("effort", selection.effort),

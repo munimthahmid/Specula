@@ -10,7 +10,7 @@ Local setup uses `.claude/skills` in the [selected project](README.md) and regis
 
 ## Models and accounts
 
-Claude Code also reads `CLAUDE_MODEL`. The effort is one of `low`, `medium`, `high`, `xhigh` or `max`. Pipeline runs use `max` when you give no effort; `--effort=default` leaves the choice to Claude Code.
+Specular's Claude Code adapter also reads `CLAUDE_MODEL`. The effort is one of `low`, `medium`, `high`, `xhigh` or `max`. Pipeline runs use `max` when you give no effort; `--effort=default` leaves the choice to Claude Code.
 
 To use another Claude account, log in to it once with its own configuration directory, install Specular's skills and MCP servers there, and select it by name with `--claude-alias=NAME` or `CLAUDE_ALIAS=NAME`:
 

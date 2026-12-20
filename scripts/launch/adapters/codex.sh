@@ -59,6 +59,7 @@ AUTH_REFRESH_FAILURE_RC=72  # Keep in sync with src/specular/adapters/utils/tran
 PLAIN_TRANSIENT_DIAGNOSTIC_RC=78  # Internal event-stream candidate; never returned to the runner.
 SESSION_CHANGED_RC=79  # The CLI continued another session; keep in sync with src/specular/adapters/utils/resume.py.
 RESUME_STATE_ERROR_RC=80  # Internal event-stream integrity failure; never returned to the runner. Keep in sync with resume.py.
+STALL_TIMEOUT_RC=81  # Adapter watchdog stall contract; never a native passthrough. Keep in sync with transient.py.
 
 for arg in "$@"; do
   case "$arg" in
@@ -366,7 +367,7 @@ sys.stdout.write(json.dumps(text, ensure_ascii=False).replace("\x7f", "\\u007f")
     # Native 74 is EX_IOERR; only a classified provider diagnostic may expose
     # Specular's retry/resume contract to the phase runner.
     codex_rc=1
-  elif (( codex_rc == AUTH_REFRESH_FAILURE_RC )); then
+  elif (( codex_rc == AUTH_REFRESH_FAILURE_RC || codex_rc == STALL_TIMEOUT_RC )); then
     codex_rc=1  # Likewise never a native passthrough.
   fi
 

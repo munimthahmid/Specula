@@ -37,12 +37,14 @@ def check_key(pipeline: CIPipeline, guidance: str) -> str | None:
         return None
     if pipeline.checker != "tlc" and not pipeline.checker_version:
         return None
+    agy_project = pipeline._resolved_agy_project()
     document = {
         "method": method_digest(),
         "agent": selection.agent,
         "model": model,
         "effort": effort,
         "profile": pipeline.claude_alias,
+        **({"agy_project": agy_project} if agy_project is not None else {}),
         "max_turns": pipeline.max_turns,
         "guidance": guidance,
         "checker": pipeline.checker,
