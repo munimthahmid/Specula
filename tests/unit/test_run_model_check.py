@@ -144,6 +144,7 @@ class RunModelCheckTests(unittest.TestCase):
     def test_apalache_uses_bounded_checks_and_native_output(self) -> None:
         self.config.write_text(
             '(* VIEW\nCONSTRAINT *)\nCONSTANT S = "SYMMETRY"\nSPECIFICATION Spec \\* ALIAS PROPERTY\n'
+            "INVARIANT MY_VIEW ViewSafe Constraint_OK\n"
         )
         (self.bin / "java").rename(self.bin / "apalache-mc")
         env = self.env(SPECULAR_TLC_BACKEND="apalache-mc", SPECULAR_TLC_WORKER_LIMIT="1")
@@ -208,8 +209,53 @@ class RunModelCheckTests(unittest.TestCase):
                 self.config.write_text(f"SPECIFICATION Spec {directive} Limit\n")
                 result = self.run_wrapper(env, "invalid.log")
                 self.assertEqual(result.returncode, 1)
-                self.assertIn(f"Apalache ignores {directive}", result.stderr)
+                self.assertIn(directive, result.stderr)
+                self.assertIn("This configuration needs TLC", result.stderr)
                 self.assertFalse(self.java_log.exists())
+
+        # Apalache's cfg lexer matches keywords as prefixes: VIEW_SAFE becomes VIEW _SAFE.
+        for name in (
+            "VIEW_SAFE",
+            "VIEWSTABLE",
+            "ALIAS_FREE",
+            "SYMMETRY_OK",
+            "POSTCONDITION_OK",
+            "CONSTRAINT_OK",
+            "ACTION_CONSTRAINTS_OK",
+            "PROPERTY_OK",
+        ):
+            with self.subTest(name=name):
+                self.config.write_text(f"SPECIFICATION Spec\nINVARIANT TypeOK {name}\n")
+                result = self.run_wrapper(env, "invalid.log")
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(f"Apalache reads {name}", result.stderr)
+                self.assertFalse(self.java_log.exists())
+
+    def test_apalache_keeps_launcher_temp_files_in_control_dir(self) -> None:
+        # Like the Apalache launcher: a SANY directory in TMPDIR, or ./tmp without TMPDIR.
+        sany_log = self.root / "sany.dir"
+        launcher = self.bin / "apalache-mc"
+        launcher.write_text(
+            "#!/bin/sh\n"
+            'if [ -z "${TMPDIR:-}" ]; then TMPDIR="$(pwd)/tmp"; mkdir -p "$TMPDIR"; fi\n'
+            'mktemp -d "$TMPDIR/SANYXXXXXXXXXX" > "$FAKE_SANY_LOG" || exit 93\n'
+        )
+        launcher.chmod(0o755)
+        env = self.env(SPECULAR_TLC_BACKEND="apalache-mc", SPECULAR_TLC_WORKER_LIMIT="1", FAKE_SANY_LOG=str(sany_log))
+        unset = dict(env)
+        unset.pop("TMPDIR")
+        # Without a resource dir, the guard keeps its shared state in TMPDIR.
+        env.pop("SPECULAR_TLC_RESOURCE_DIR")
+        for name, run_env in (("TMPDIR set", env), ("TMPDIR unset", unset)):
+            with self.subTest(name):
+                result = self.run_wrapper(run_env, "check.log")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                sany = Path(sany_log.read_text().strip())
+                self.assertIn("specular-tlc-control-", str(sany))
+                self.assertFalse(sany.exists())
+                self.assertFalse((self.work / "tmp").exists())
+        # The resource guard still keeps its shared state in the caller's TMPDIR.
+        self.assertEqual([path.name for path in self.tmp.iterdir()], [f"specular-tlc-resources-{os.getuid()}"])
 
     def test_warpspec_uses_tlc_flags_without_java(self) -> None:
         (self.root / "lib/tla2tools.jar").unlink()
