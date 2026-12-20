@@ -1,6 +1,6 @@
 # OpenCode
 
-OpenCode (`--agent=opencode`) can run models from many providers. It does not run in Specular's sandbox, and `specular setup` does not register MCP servers for it.
+OpenCode (`--agent=opencode`) can run models from many providers. `specular setup` does not register MCP servers for it.
 
 ## Setup
 
@@ -14,7 +14,7 @@ Specular's OpenCode adapter also reads `OPENCODE_MODEL` and `OPENCODE_EFFORT`. M
 
 ## Sandbox
 
-OpenCode does not run in the sandbox. With `SPECULAR_SANDBOX=on`, Specular prints a warning and runs OpenCode without it.
+In the sandbox, OpenCode can keep its database only in its data directory, `~/.local/share/opencode` (or `$XDG_DATA_HOME/opencode`). If `OPENCODE_DB` points anywhere else, Specular stops before starting OpenCode.
 
 ## Resource monitoring
 

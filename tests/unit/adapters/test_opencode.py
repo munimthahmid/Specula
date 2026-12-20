@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import sqlite3
 import subprocess
 import sys
 from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any
+
+from specular.adapters import opencode
 
 from .harness import (
     OPENCODE_SH,
@@ -1150,3 +1153,278 @@ class OpenCodeSubagentRounds(AdapterCase):
         with contextlib.closing(sqlite3.connect(self.database)) as database:
             database.execute("DELETE FROM session WHERE id = 'ses_p'")
             database.commit()
+
+
+class OpenCodeSandbox(AdapterCase):
+    """SPECULAR_SANDBOX=on runs OpenCode through the sandbox backend, recorded by a fake `node`."""
+
+    def setUp(self) -> None:
+        self.base = self.sandbox()
+        self.home = self.base / "home"
+        self.cwd = self.base / "outer" / "repo" / "sub"
+        self.cwd.mkdir(parents=True)
+        self.home.mkdir()
+        (self.base / ".git").mkdir()  # Keeps OpenCode's .opencode search inside this test.
+        self.bin = self.base / "bin"
+        self._write_fake(self.bin, "opencode", self._fixture(), record_extra=True)
+        self.calls = self.base / "sandbox-calls.txt"
+        node = self.bin / "node"
+        node.write_text(
+            f'#!/usr/bin/env bash\nprintf "%s\\n" "$@" "<end>" >> {str(self.calls)!r}\n'
+            'while [[ "$1" != "--" ]]; do shift; done\nshift\nexec "$@"\n',
+            encoding="utf-8",
+        )
+        node.chmod(0o755)
+
+    def _fixture(self) -> Path:
+        fixture = self.base / "fixture.txt"
+        fixture.write_text(OpenCodeAdapter.FIXTURE)
+        return fixture
+
+    def run_sandboxed(self, **extra: str) -> subprocess.CompletedProcess[str]:
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if not k.startswith(("SPECULAR_", "XDG_", "OPENCODE_", "ADAPTER_")) and k not in ("HOME", "PATH")
+        }
+        env.update(
+            HOME=str(self.home),
+            PATH=f"{self.bin}:/usr/bin:/bin",
+            SPECULAR_SANDBOX="on",
+            SPECULAR_SANDBOX_BACKEND="/x/backend.mjs",
+            SPECULAR_WORK_DIR=str(self.cwd),
+            ADAPTER_ARGV_FILE=str(self.base / "argv.txt"),
+            ADAPTER_STDIN_FILE=str(self.base / "stdin.txt"),
+        )
+        env.update(extra)
+        prompt = self.base / "prompt.md"
+        prompt.write_text("the prompt\n")
+        return subprocess.run(
+            [str(OPENCODE_SH), f"--prompt-file={prompt}", f"--log={self.base}/out.log"],
+            cwd=self.cwd,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def sandbox_calls(self) -> list[list[str]]:
+        if not self.calls.exists():
+            return []
+        calls: list[list[str]] = []
+        current: list[str] = []
+        for line in self.calls.read_text().splitlines():
+            if line == "<end>":
+                calls.append(current)
+                current = []
+            else:
+                current.append(line)
+        return calls
+
+    def expected_prefix(self, *writable: Path) -> list[str]:
+        prefix = ["/x/backend.mjs", "--workspace", str(self.cwd)]
+        for path in writable:
+            prefix += ["--write", str(path)]
+        return [*prefix, "--"]
+
+    def default_state(self) -> list[Path]:
+        return [
+            self.home / ".local" / "share" / "opencode",
+            self.home / ".local" / "state" / "opencode",
+            self.home / ".cache" / "opencode",
+        ]
+
+    def test_sandbox_wraps_opencode_and_allows_only_its_state(self) -> None:
+        for value in ("on", "ON", "On"):
+            with self.subTest(value=value):
+                self.calls.unlink(missing_ok=True)
+                result = self.run_sandboxed(SPECULAR_SANDBOX=value)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                prefix = self.expected_prefix(*self.default_state())
+                probe, launch = self.sandbox_calls()
+                self.assertEqual(probe, [*prefix, "opencode", "--version"])
+                argv = (self.base / "argv.txt").read_text().splitlines()
+                self.assertEqual(launch, [*prefix, "opencode", *argv])
+                self.assertEqual(argv[:2], ["run", "--format=json"])
+                self.assertEqual((self.base / "stdin.txt").read_text(), "the prompt\n")
+                for path in self.default_state():
+                    self.assertTrue(path.is_dir(), path)  # srt ignores a write path that does not exist
+                self.assertTrue((self.home / ".config" / "opencode").is_dir())
+
+    def test_opencode_2_runs_with_a_private_server(self) -> None:
+        (self.cwd / ".opencode").mkdir()
+        config_dir = self.base / "missing-config"
+        for version in ("opencode v2.0.0", "opencode v2.6.6"):
+            with self.subTest(version=version):
+                self.calls.unlink(missing_ok=True)
+                result = self.run_sandboxed(OPENCODE_VERSION_TEXT=version, OPENCODE_CONFIG_DIR=str(config_dir))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                probe, launch = self.sandbox_calls()
+                self.assertEqual(probe[-2:], ["opencode", "--version"])
+                argv = (self.base / "argv.txt").read_text().splitlines()
+                self.assertEqual(argv[:3], ["run", "--standalone", "--format=json"])
+                self.assertEqual(launch[launch.index("--") + 1 :], ["opencode", *argv])
+        self.assertTrue(config_dir.is_dir())
+        self.assertFalse((config_dir / ".gitignore").exists())
+        self.assertFalse((self.cwd / ".opencode" / ".gitignore").exists())
+        self.assertFalse((self.home / ".config" / "opencode" / ".gitignore").exists())
+
+    def test_opencode_1_runs_without_standalone(self) -> None:
+        result = self.run_sandboxed(OPENCODE_VERSION_TEXT="1.19.6")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("--standalone", (self.base / "argv.txt").read_text().splitlines())
+        self.assertTrue((self.home / ".config" / "opencode" / ".gitignore").is_file())
+
+    def test_unknown_opencode_version_stops_before_launch(self) -> None:
+        for extra in (
+            {"OPENCODE_VERSION_TEXT": "unknown"},
+            {"OPENCODE_VERSION_EXIT": "1"},
+            {"OPENCODE_VERSION_TEXT": ""},
+        ):
+            with self.subTest(extra=extra):
+                self.calls.unlink(missing_ok=True)
+                result = self.run_sandboxed(**extra)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("opencode adapter: cannot read the OpenCode version", result.stderr)
+                self.assertEqual([call[-1] for call in self.sandbox_calls()], ["--version"])
+                self.assertFalse((self.base / "argv.txt").exists())
+
+    def test_xdg_directories_are_used_and_resolved(self) -> None:
+        real = self.base / "real-data"
+        real.mkdir()
+        (self.base / "data").symlink_to(real)
+        result = self.run_sandboxed(
+            XDG_DATA_HOME=str(self.base / "data"),
+            XDG_STATE_HOME=str(self.base / "state"),
+            XDG_CACHE_HOME=str(self.base / "cache"),
+            XDG_CONFIG_HOME=str(self.base / "config"),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        writable = [real / "opencode", self.base / "state" / "opencode", self.base / "cache" / "opencode"]
+        call = self.sandbox_calls()[0]
+        self.assertEqual(call[: call.index("--") + 1], self.expected_prefix(*writable))
+        self.assertEqual((self.base / "config" / "opencode" / ".gitignore").read_text(), opencode.CONFIG_GITIGNORE)
+        self.assertFalse((self.home / ".local").exists())
+        self.assertFalse((self.home / ".config").exists())
+
+    def test_a_database_inside_the_data_directory_adds_no_write_path(self) -> None:
+        data = self.home / ".local" / "share" / "opencode"
+        for database in ("custom.db", ":memory:", "sub/../x.db", str(data / "sub" / "x.db")):
+            with self.subTest(database=database):
+                self.calls.unlink(missing_ok=True)
+                result = self.run_sandboxed(OPENCODE_DB=database)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                for call in self.sandbox_calls():
+                    self.assertEqual(call[: call.index("--") + 1], self.expected_prefix(*self.default_state()))
+
+    def test_a_database_outside_the_data_directory_stops_before_launch(self) -> None:
+        elsewhere = self.base / "db"
+        elsewhere.mkdir()
+        data = self.home / ".local" / "share" / "opencode"
+        data.mkdir(parents=True)
+        (data / "link.db").symlink_to(elsewhere / "x.db")
+        for database in (str(elsewhere / "x.db"), "../x.db", "link.db"):
+            with self.subTest(database=database):
+                result = self.run_sandboxed(OPENCODE_DB=database)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(
+                    f"cannot prepare OpenCode's state directories for the sandbox: OPENCODE_DB is outside {data}",
+                    result.stderr,
+                )
+                self.assertEqual(self.sandbox_calls(), [])
+                self.assertFalse((self.base / "argv.txt").exists())
+        self.assertEqual(list(elsewhere.iterdir()), [])
+
+    def test_missing_config_gitignores_are_written_where_opencode_writes_them(self) -> None:
+        repo = self.base / "outer" / "repo"
+        (repo / ".git").mkdir()
+        config_dir = self.base / "extra-config"
+        for directory in (repo / ".opencode", self.cwd / ".opencode", self.home / ".opencode", config_dir):
+            directory.mkdir()
+        (self.base / "outer" / ".opencode").mkdir()  # Above the Git work tree: OpenCode does not look there.
+        kept = self.home / ".config" / "opencode" / ".gitignore"
+        kept.parent.mkdir(parents=True)
+        kept.write_text("user content\n")
+        result = self.run_sandboxed(OPENCODE_CONFIG_DIR=str(config_dir))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for directory in (repo / ".opencode", self.cwd / ".opencode", self.home / ".opencode", config_dir):
+            self.assertEqual((directory / ".gitignore").read_text(), opencode.CONFIG_GITIGNORE, directory)
+        self.assertEqual(kept.read_text(), "user content\n")
+        self.assertFalse((self.base / "outer" / ".opencode" / ".gitignore").exists())
+
+    def test_without_git_the_search_reaches_the_root(self) -> None:
+        # A path outside any repository (the test directory itself may be inside one).
+        cwd = Path("/nonexistent-specular-test/a")
+        dirs = opencode._config_dirs({"HOME": str(self.home)}, cwd)
+        self.assertEqual(dirs[1:4], [cwd / ".opencode", cwd.parent / ".opencode", Path("/.opencode")])
+
+    def test_disabled_project_config_skips_project_directories(self) -> None:
+        (self.cwd / ".opencode").mkdir()
+        (self.home / ".opencode").mkdir()
+        for value in ("true", "1", "TRUE"):
+            with self.subTest(value=value):
+                result = self.run_sandboxed(OPENCODE_DISABLE_PROJECT_CONFIG=value)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertFalse((self.cwd / ".opencode" / ".gitignore").exists())
+        self.assertTrue((self.home / ".opencode" / ".gitignore").is_file())
+        result = self.run_sandboxed(OPENCODE_DISABLE_PROJECT_CONFIG="yes")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.cwd / ".opencode" / ".gitignore").is_file())
+
+    def test_a_file_named_like_a_config_directory_is_left_alone(self) -> None:
+        (self.cwd / ".opencode").write_text("not a directory\n")
+        result = self.run_sandboxed()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.cwd / ".opencode").read_text(), "not a directory\n")
+
+    def test_unwritable_config_gitignore_does_not_stop_the_launch(self) -> None:
+        if os.geteuid() == 0:
+            self.skipTest("root ignores directory permissions")
+        locked = self.home / ".opencode"
+        locked.mkdir()
+        locked.chmod(0o555)
+        self.addCleanup(locked.chmod, 0o755)
+        result = self.run_sandboxed()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((locked / ".gitignore").exists())
+        self.assertEqual(len(self.sandbox_calls()), 2)
+
+    def test_state_that_cannot_be_prepared_stops_before_launch(self) -> None:
+        (self.home / ".local").write_text("a file where a directory belongs\n")
+        result = self.run_sandboxed()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("opencode adapter: cannot prepare OpenCode's state directories for the sandbox:", result.stderr)
+        self.assertEqual(self.sandbox_calls(), [])
+        self.assertFalse((self.base / "argv.txt").exists())
+
+    def test_symlink_loop_stops_before_launch(self) -> None:
+        loop = self.base / "loop"
+        loop.symlink_to(loop)
+        result = self.run_sandboxed(XDG_STATE_HOME=str(loop))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("cannot prepare OpenCode's state directories for the sandbox", result.stderr)
+        self.assertEqual(self.sandbox_calls(), [])
+
+    def test_flag_probe_runs_in_the_sandbox(self) -> None:
+        context = {"mcpServers": {"specular_context": {"command": "python3", "args": ["server.py"], "env": {}}}}
+        result = self.run_sandboxed(SPECULAR_PHASE="incremental", SPECULAR_CONTEXT_MCP_JSON=json.dumps(context))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        version, probe, launch = self.sandbox_calls()
+        prefix = self.expected_prefix(*self.default_state())
+        self.assertEqual(version, [*prefix, "opencode", "--version"])
+        self.assertEqual(probe, [*prefix, "opencode", "run", "--help"])
+        self.assertEqual(launch[: len(prefix)], prefix)
+        self.assertEqual(launch[len(prefix)], "opencode")
+
+    def test_sandbox_off_launches_opencode_directly(self) -> None:
+        (self.home / ".opencode").mkdir()
+        for value in ("off", ""):
+            with self.subTest(value=value):
+                result = self.run_sandboxed(SPECULAR_SANDBOX=value)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual((self.base / "argv.txt").read_text().splitlines()[0], "run")
+        self.assertEqual(self.sandbox_calls(), [])
+        self.assertFalse((self.home / ".local").exists())
+        self.assertFalse((self.home / ".cache").exists())
+        self.assertFalse((self.home / ".config").exists())
+        self.assertFalse((self.home / ".opencode" / ".gitignore").exists())

@@ -168,10 +168,9 @@ class TestLadder(unittest.TestCase):
         for sandbox in ("on", "ON", "On", "off", ""):
             with self.subTest(sandbox=sandbox), mock.patch.dict(os.environ, {"SPECULAR_SANDBOX": sandbox}):
                 sandboxed = sandbox.lower() == "on"
-                for agent in ("agy", "claude-code", "codex", "copilot-cli"):
+                for agent in ("agy", "claude-code", "codex", "copilot-cli", "opencode"):
                     self.assertEqual(policy_recovery.can_compact(agent), not sandboxed, agent)
-                for agent in ("opencode", "pi"):
-                    self.assertTrue(policy_recovery.can_compact(agent), agent)
+                self.assertTrue(policy_recovery.can_compact("pi"))
                 for agent in ("cursor-cli", "kiro-cli"):
                     self.assertFalse(policy_recovery.can_compact(agent), agent)
 

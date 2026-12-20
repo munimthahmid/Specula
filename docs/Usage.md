@@ -142,7 +142,7 @@ Keep `~/.specular/runs` and your CI directories if you need the results.
 
 The agent sandbox is off by default, and normal runs do not need it. `specular setup` does not install its dependencies.
 
-To use it with Claude Code, Codex, Cursor CLI, Antigravity CLI, or GitHub Copilot CLI, install Node.js 20.11+ and SRT:
+To use it with Claude Code, Codex, Cursor CLI, Antigravity CLI, GitHub Copilot CLI, or OpenCode, install Node.js 20.11+ and SRT:
 
 ```bash
 npm install -g @anthropic-ai/sandbox-runtime
@@ -158,7 +158,7 @@ export SPECULAR_SANDBOX_EXTRA_WRITE="/path/to/source:$HOME/.cache"
 specular run --artifact=/path/to/source "name|owner/repository|language|reference"
 ```
 
-The sandbox is a guardrail, not a security boundary: its default policy restricts writes but leaves reads and network access open. Kiro CLI, OpenCode and Pi do not run in it; they print a warning and run without it. The first sandboxed run copies the default policy to `~/.specular/sandbox.json` unless a policy already exists there or in `.specular/sandbox.json` in the launch directory. Read the [sandbox guide](../scripts/launch/sandbox/README.md) before enabling it or tightening the policy.
+The sandbox is a guardrail, not a security boundary: its default policy restricts writes but leaves reads and network access open. Kiro CLI and Pi do not run in it; they print a warning and run without it. The first sandboxed run copies the default policy to `~/.specular/sandbox.json` unless a policy already exists there or in `.specular/sandbox.json` in the launch directory. Read the [sandbox guide](../scripts/launch/sandbox/README.md) before enabling it or tightening the policy.
 
 ### First run
 

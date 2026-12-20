@@ -173,6 +173,10 @@ class AdapterCase(unittest.TestCase):
             ]
         if name == "opencode":
             lines += [
+                'if [[ "${1:-}" == "--version" ]]; then',
+                '  printf "%s\\n" "${OPENCODE_VERSION_TEXT-1.14.48}"',
+                '  exit "${OPENCODE_VERSION_EXIT:-0}"',
+                "fi",
                 # System-prompt staging: copy the last config `instructions` file
                 # while it exists (the adapter removes it after the CLI exits).
                 'if [[ -n "${ADAPTER_INSTRUCTIONS_FILE:-}" ]]; then',
