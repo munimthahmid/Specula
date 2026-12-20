@@ -8,7 +8,7 @@ Confirm finding **{{finding_id}}** by following the bug-confirmation skill (`gui
 - Write and ACTUALLY EXECUTE `repro/test_bug{{finding_id}}_*`.
 - Header fields:
   - `- **Source**: MC` (real counterexample) or `Code Review` (no-violation / code-review)
-  - `- **Novelty**: NEW` or `KNOWN (cite: <URL/dataset-id>; fix-status: unfixed|fixed)` — set from evidence, not by default (see the skill); follow the skill’s known-status policy. Before writing `NEW`, do at least one prior-report search — upstream issues **and recently merged/closed PRs** (a fix that landed days ago still makes it KNOWN); `NEW` means you looked and found nothing for THIS mechanism, not that you skipped looking. (Do this via the issue tracker / git history only — do NOT open `bug-report.md` or other findings, per the "Do NOT" list below.)
+  - `- **Novelty**: NEW`, `PARTIALLY KNOWN (cite: <URL/dataset-id/file:line>; known: <what is already reported>; new: <what is not>)`, or `KNOWN (cite: <URL/dataset-id>; fix-status: unfixed|fixed)` (`fixed` only when a fix is merged) — set from evidence after the prior-report search the skill describes (Phase 1 Steps 2–3), not by default; follow the skill’s known-status policy. `NEW` means you looked and found nothing that reports this defect or any part of it, not that you skipped looking. (Search the upstream tracker, git history, and source only — do NOT open `bug-report.md` or other findings, per the "Do NOT" list below.)
   - `- **Location**: file:line`
 - Body sections (they become the verdict body): `## Description`, `## Trigger scenario`, `## Developer intent`, `## Reproduction result` (paste real output), `## Recommendation`.
 - If you write `{{fdir}}/issue.json`: `title` is at most 160 characters and every dependency `start`/`end` is a single exact line from that file; in a configured run, run `specular findings --work {{work_dir}} validate --input {{fdir}}/issue.json` before finishing.
@@ -29,7 +29,7 @@ If you cannot honestly answer these in the bug's favour, do NOT manufacture a pa
 | MC | `MASKED`, `ENV_LIMITED`, `PENDING REPAIR`, `NEEDS MORE INFO` | `FALSE POSITIVE`, `DROPPED` |
 | Code Review | `MASKED`, `ENV_LIMITED`, `FALSE POSITIVE`, `DROPPED`, `NEEDS MORE INFO` | `PENDING REPAIR` |
 
-`DROPPED` remains only for the code-review × already-reported pre-filter. Every honest outcome beats a fabricated `REPRODUCED`.
+`DROPPED` remains only for the code-review × `KNOWN` pre-filter; a `PARTIALLY KNOWN` finding is never dropped. Every honest outcome beats a fabricated `REPRODUCED`.
 
 ## Do NOT
 - Do not read or touch other findings, the spec files, `bug-report.md`, `confirmed-bugs.md`, or the shared `repair-requests/` queue. Do not allocate an RR number yourself.

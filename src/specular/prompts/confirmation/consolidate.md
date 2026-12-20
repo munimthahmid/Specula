@@ -49,7 +49,7 @@ more MC candidates — same mechanism, same code site (compare the Scenario's ci
 
 Do NOT drop a Scenario for being "defensive coding", "test-coverage", "liveness
 only", or "probably not a bug" — those are candidates too; confirmation
-decides. Do NOT apply the code-review×already-known pre-filter here (it
+decides. Do NOT apply the code-review × known pre-filter here (it
 needs an issue-tracker search — leave it to confirmation). Removing DUPLICATES is
 the only removal you do.
 

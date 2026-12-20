@@ -3782,7 +3782,9 @@ class TestDebateGate(ConfirmCase):
         outcome.bug_no = 1
         C.aggregate(cfg, [outcome])
         report = (ws.work_dir("T") / "confirmed-bugs.md").read_text()
-        self.assertIn("Reproduced bugs: 1 = 0 NEW + 0 KNOWN-unfixed + 1 KNOWN-fixed + 0 UNKNOWN", report)
+        self.assertIn(
+            "Reproduced bugs: 1 = 0 NEW + 0 PARTIALLY KNOWN + 0 KNOWN-unfixed + 1 KNOWN-fixed + 0 UNKNOWN", report
+        )
 
 
 class TestAggregate(ConfirmCase):
@@ -3805,20 +3807,36 @@ class TestAggregate(ConfirmCase):
 
     def test_novelty_split_counts_known_unfixed(self) -> None:
         cb = self._confirmed_bugs("- **Novelty**: KNOWN (cite: http://x; fix-status: unfixed)\nVERDICT: REPRODUCED")
-        self.assertIn("Reproduced bugs: 1 = 0 NEW + 1 KNOWN-unfixed + 0 KNOWN-fixed + 0 UNKNOWN", cb)
+        self.assertIn(
+            "Reproduced bugs: 1 = 0 NEW + 0 PARTIALLY KNOWN + 1 KNOWN-unfixed + 0 KNOWN-fixed + 0 UNKNOWN", cb
+        )
 
     def test_novelty_known_fixed_flagged_separately(self) -> None:
         cb = self._confirmed_bugs("- **Novelty**: KNOWN (cite: http://x; fix-status: fixed)\nVERDICT: REPRODUCED")
-        self.assertIn("0 NEW + 0 KNOWN-unfixed", cb)
+        self.assertIn("0 NEW + 0 PARTIALLY KNOWN + 0 KNOWN-unfixed", cb)
         self.assertIn("+ 1 KNOWN-fixed + 0 UNKNOWN", cb)
+
+    def test_novelty_partially_known_counted_separately(self) -> None:
+        cb = self._confirmed_bugs(
+            "- **Novelty**: PARTIALLY KNOWN (cite: http://x; known: path A; new: path B)\nVERDICT: REPRODUCED"
+        )
+        self.assertIn(
+            "Reproduced bugs: 1 = 0 NEW + 1 PARTIALLY KNOWN + 0 KNOWN-unfixed + 0 KNOWN-fixed + 0 UNKNOWN", cb
+        )
+
+    def test_partially_known_without_citation_stays_unknown(self) -> None:
+        self.assertEqual(C._novelty("- **Novelty**: PARTIALLY KNOWN (known: path A; new: path B)"), "UNKNOWN")
+        self.assertEqual(C._novelty("- **Novelty**: partially-known (cite: issue-7; new: path B)"), "PARTIALLY KNOWN")
 
     def test_missing_novelty_stays_unknown(self) -> None:
         cb = self._confirmed_bugs("VERDICT: REPRODUCED")
-        self.assertIn("Reproduced bugs: 1 = 0 NEW + 0 KNOWN-unfixed + 0 KNOWN-fixed + 1 UNKNOWN", cb)
+        self.assertIn(
+            "Reproduced bugs: 1 = 0 NEW + 0 PARTIALLY KNOWN + 0 KNOWN-unfixed + 0 KNOWN-fixed + 1 UNKNOWN", cb
+        )
 
     def test_masked_is_a_finding_not_a_reproduced_bug(self) -> None:
         cb = self._confirmed_bugs("VERDICT: MASKED")
-        self.assertIn("Reproduced bugs: 0 = 0 NEW + 0 KNOWN-unfixed", cb)  # masked is NOT a bug
+        self.assertIn("Reproduced bugs: 0 = 0 NEW + 0 PARTIALLY KNOWN + 0 KNOWN-unfixed", cb)  # masked is NOT a bug
         self.assertIn("Masked live findings: 1", cb)  # it is a finding
         self.assertIn("Env-limited findings: 0", cb)
         self.assertIn("| 1 | MC-1 | MASKED |", cb)

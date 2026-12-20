@@ -11,6 +11,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Use `specular run --checker=apalache-mc` for [bounded symbolic checks with Apalache](docs/Usage.md#apalache).
 - Use `specular run --checker=warpspec` for experimental [WarpSpec](docs/Usage.md#warpspec) model checking and simulation. TLC remains the default.
 
+### Changed
+
+- Bug confirmation labels each bug's novelty `NEW`, `PARTIALLY KNOWN`, or `KNOWN`, and `confirmed-bugs.md` counts partially known bugs separately. A bug is partially known when part of it is already on record: one of the defects it needs, another path to the same wrong outcome, or a code comment that describes the same failure. Issues closed without a fix, and reports filed against another component that describe the same defect, now make a bug known; a code-review finding they already report is dropped before reproduction.
+
 ## [1.7.1] - 2026-12-19
 
 ### Security

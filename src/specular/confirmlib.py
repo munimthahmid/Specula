@@ -5218,17 +5218,21 @@ def _consolidate_after_scenarios(cfg: ConfirmConfig) -> None:
 
 
 def _novelty(body: str) -> str:
-    """Parse the Reproducer's per-bug Novelty: NEW / KNOWN-unfixed / KNOWN-fixed.
-    Missing claims stay UNKNOWN; absence is not evidence that a bug is new."""
+    """Parse the Reproducer's per-bug Novelty: NEW / PARTIALLY KNOWN /
+    KNOWN-unfixed / KNOWN-fixed. Missing claims stay UNKNOWN; absence is not
+    evidence that a bug is new."""
     claims = re.findall(r"(?im)^\s*-?\s*\*\*Novelty\*\*:\s*([^\r\n]+)", body)
     if not claims:
         return "UNKNOWN"
     claim = claims[-1]
-    kind = re.match(r"\s*(NEW|KNOWN)\b", claim, re.IGNORECASE)
+    kind = re.match(r"\s*(NEW|KNOWN|PARTIALLY[ -]KNOWN)\b", claim, re.IGNORECASE)
     if not kind:
         return "UNKNOWN"
     if kind.group(1).upper() == "NEW":
         return "NEW"
+    if kind.group(1).upper().startswith("PARTIALLY"):
+        # A partial claim must name what is already known.
+        return "PARTIALLY KNOWN" if re.search(r"cite:\s*\S", claim, re.IGNORECASE) else "UNKNOWN"
     # Bind fix-status to the same (last) Novelty declaration. An older claim's
     # metadata must not leak into a debate correction.
     fix = re.search(r"fix-status:\s*(unfixed|fixed)", claim, re.IGNORECASE)
@@ -5307,6 +5311,7 @@ def aggregate(cfg: ConfirmConfig, outcomes: list[Outcome]) -> None:
     reproduced = [o for o, status in effective if status == "REPRODUCED"]
     nov = [_novelty(o.body) for o in reproduced]
     n_new = nov.count("NEW")
+    n_partial = nov.count("PARTIALLY KNOWN")
     n_known_unfixed = nov.count("KNOWN-unfixed")
     n_known_fixed = nov.count("KNOWN-fixed")
     n_unknown = nov.count("UNKNOWN")
@@ -5316,8 +5321,8 @@ def aggregate(cfg: ConfirmConfig, outcomes: list[Outcome]) -> None:
 
     lines = [f"# Confirmation Report — {cfg.name}", "", "## Final Result", ""]
     split = (
-        f"Reproduced bugs: {len(reproduced)} = {n_new} NEW + {n_known_unfixed} KNOWN-unfixed"
-        f" + {n_known_fixed} KNOWN-fixed + {n_unknown} UNKNOWN"
+        f"Reproduced bugs: {len(reproduced)} = {n_new} NEW + {n_partial} PARTIALLY KNOWN"
+        f" + {n_known_unfixed} KNOWN-unfixed + {n_known_fixed} KNOWN-fixed + {n_unknown} UNKNOWN"
     )
     lines.append(split)
     # The "finding" tier — real defects that are not confirmed live bugs: real but

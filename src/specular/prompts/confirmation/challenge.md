@@ -58,8 +58,9 @@ is reachability, consequence, a claimed contract, or novelty. Do the targeted
 check and CITE it: grep for the trait/contract the finding says is violated; open
 the cited issue/PR to see if it is still open or the reporter themselves doubted
 it was a bug; read the caller to see whether a guard masks the symptom; check the
-bug-report's own carry-forward / known flags and the commit history for whether
-this is really NEW.
+bug-report's own carry-forward / known flags, upstream issues and PRs in any state
+(including ones filed against other components), and the commit history for
+whether this is really NEW, PARTIALLY KNOWN, or KNOWN.
 
 - If the bug may be real but the repro is weak, say HOW to strengthen it (which
   public API, which escalation level, where to widen a race with a documented delay).
