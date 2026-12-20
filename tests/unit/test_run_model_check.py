@@ -142,7 +142,9 @@ class RunModelCheckTests(unittest.TestCase):
         )
 
     def test_apalache_uses_bounded_checks_and_native_output(self) -> None:
-        self.config.write_text('(* VIEW\nCONSTRAINT *)\nCONSTANT S = "SYMMETRY"\nSPECIFICATION Spec \\* ALIAS\n')
+        self.config.write_text(
+            '(* VIEW\nCONSTRAINT *)\nCONSTANT S = "SYMMETRY"\nSPECIFICATION Spec \\* ALIAS PROPERTY\n'
+        )
         (self.bin / "java").rename(self.bin / "apalache-mc")
         env = self.env(SPECULAR_TLC_BACKEND="apalache-mc", SPECULAR_TLC_WORKER_LIMIT="1")
         result = self.run_wrapper(env, "symbolic check.log", "-d", "7", "-D")
@@ -192,7 +194,16 @@ class RunModelCheckTests(unittest.TestCase):
     def test_apalache_rejects_ignored_configuration_directives(self) -> None:
         (self.bin / "apalache-mc").symlink_to(self.bin / "java")
         env = self.env(SPECULAR_TLC_BACKEND="apalache-mc")
-        for directive in ("CONSTRAINT", "ACTION_CONSTRAINTS", "VIEW", "SYMMETRY", "ALIAS", "POSTCONDITION"):
+        for directive in (
+            "PROPERTY",
+            "PROPERTIES",
+            "CONSTRAINT",
+            "ACTION_CONSTRAINTS",
+            "VIEW",
+            "SYMMETRY",
+            "ALIAS",
+            "POSTCONDITION",
+        ):
             with self.subTest(directive=directive):
                 self.config.write_text(f"SPECIFICATION Spec {directive} Limit\n")
                 result = self.run_wrapper(env, "invalid.log")

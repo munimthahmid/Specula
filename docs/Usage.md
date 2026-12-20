@@ -421,7 +421,7 @@ Each model check uses `apalache-mc check` with the selected TLC configuration. T
 
 Use `-w auto` or `-w 1` for one solver and `-D` to check deadlocks. The `-m` heap limit and `-M` off-heap reservation default to 1 GiB each. Solver memory can exceed the reservation. Simulation, checkpoints, continuation, action composition and TLC JSON output are unsupported.
 
-Specular disables local `.apalache.json` overrides and rejects TLC configurations with `CONSTRAINT`, `ACTION_CONSTRAINT`, `SYMMETRY`, `VIEW`, `ALIAS` or `POSTCONDITION` because Apalache 0.63 ignores these directives. Use TLC when a check depends on them. Implementation trace validation still uses TLC.
+Specular disables local `.apalache.json` overrides and rejects TLC configurations with `PROPERTY`, `CONSTRAINT`, `ACTION_CONSTRAINT`, `SYMMETRY`, `VIEW`, `ALIAS` or `POSTCONDITION` because Apalache 0.63 ignores these directives. Use TLC when a check depends on them. Implementation trace validation still uses TLC.
 
 ### WarpSpec
 

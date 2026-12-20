@@ -35,7 +35,7 @@ try:
 except (OSError, UnicodeError) as error:
     sys.exit(f"Cannot read Apalache config: {error}")
 cfg = re.sub(r'"(?:\\.|[^"\\])*"|\\\*[^\n]*|\(\*.*?\*\)', " ", cfg, flags=re.DOTALL)
-ignored = re.search(r"\b((?:ACTION_)?CONSTRAINTS?|SYMMETRY|VIEW|ALIAS|POSTCONDITION)\b", cfg)
+ignored = re.search(r"\b(PROPERT(?:Y|IES)|(?:ACTION_)?CONSTRAINTS?|SYMMETRY|VIEW|ALIAS|POSTCONDITION)\b", cfg)
 if ignored:
     sys.exit(f"Error: Apalache ignores {ignored[0]} in {sys.argv[1]}. Use --checker=tlc for this configuration.")
 PY
