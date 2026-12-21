@@ -443,9 +443,11 @@ With `-C`, inspect the log even after a successful exit. WarpSpec can report one
 
 ### Checking counterexamples with TLC
 
-When another checker reports an invariant violation (exit 12), Specular asks TLC to reproduce the same invariant violation and sequence of states using the original spec and configuration. Successful replays are silent. If TLC finds a different path or cannot finish the check, the log shows `TLC replay: unconfirmed` and `wait_tlc` returns a `replay_warning`. The original exit code stays 12.
+When another checker reports an invariant violation (exit 12), Specular uses TLC’s Java API to check the reported initial state, each transition and the named invariant at the last state. It also checks that the model’s state and action constraints allow the path to continue at each intermediate step. As in TLC, the final successor can violate the invariant even if a constraint excludes it from further exploration.
 
-The shared runner reads TLC-style printed states by default. Backends can set `REPLAY_FORMAT=json` to request a JSON trace like WarpSpec does, or `REPLAY_FORMAT=none` for unsupported formats. JSON traces go to `<log>.trace.json` unless you specify a path with `-j`. For printed traces, Specular uses a temporary module to preserve values such as sets and functions at each step. The original spec and configuration stay unchanged. For JSON traces, TLC may explore other paths because JSON loses some TLA+ type information.
+Successful checks are silent. If a step fails or TLC cannot verify the path, the log shows `TLC replay: unconfirmed` with a reason. `wait_tlc` returns the same message in `replay_warning`. The original exit code stays 12. A warning means the path needs review. For example, `ALIAS` can hide state values, so Specular marks these traces as unconfirmed.
+
+Specular reads TLC-style printed states by default. A temporary module preserves TLA+ values such as sets and functions. The original spec and configuration stay unchanged. Backends can set `REPLAY_FORMAT=json` to request a JSON trace as WarpSpec does, or `REPLAY_FORMAT=none` for unsupported formats. Specular checks the JSON against the typed states. Without printed values, only integer and Boolean JSON states are supported. JSON traces go to `<log>.trace.json` unless you specify a path with `-j`.
 
 Replay uses one worker, a 256 MiB heap and 128 MiB of direct memory. It has up to 60 seconds within the remaining check budget. It skips TLC itself, clean runs, `-C` (multiple violations), deadlocks and liveness errors.
 

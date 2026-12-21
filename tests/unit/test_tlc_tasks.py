@@ -558,7 +558,7 @@ async def test_task_only_reports_a_replay_warning_on_failure(
     if matches:
         assert "replay_warning" not in result
     else:
-        assert "different state sequence" in result["replay_warning"]
+        assert "JSON trace differs" in result["replay_warning"]
 
 
 @pytest.mark.asyncio

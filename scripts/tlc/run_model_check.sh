@@ -24,12 +24,12 @@ CONTINUE_ON_ERROR=false
 CDOT_MODE=false
 JSON_DUMPTRACE=""
 REPLAY_FORMAT=tlc-log
-REPLAY_INPUT=""
+REPLAY_INVARIANT=""
 
-# Internal invocation by replay.py. A constrained run is never a clean check.
+# Internal invocation by replay.py. Use the normal budget and watchdog for the Java helper.
 if [ "${1:-}" = --replay ]; then
-    [ "$#" -ge 3 ] && [ -s "$2" ] && [[ "$3" =~ ^[1-9][0-9]*$ ]] || exit 2
-    REPLAY_INPUT="$2"
+    [ "$#" -ge 3 ] && [ -n "$2" ] && [[ "$3" =~ ^[1-9][0-9]*$ ]] || exit 2
+    REPLAY_INVARIANT="$2"
     REPLAY_SECONDS="$3"
     shift 3
 fi
@@ -207,9 +207,8 @@ RESOLVED_WORKERS="$WORKERS"
 CHECKER_WORKERS="$WORKERS"
 source "$RUNTIME_ROOT/$BACKEND_SCRIPT" || exit 1
 prepare_backend || exit 1
-if [ -n "$REPLAY_INPUT" ]; then
+if [ -n "$REPLAY_INVARIANT" ]; then
     [ "$BACKEND" = tlc ] || exit 2
-    CHECKER_CMD+=(-noGenerateSpecTE -loadTrace json "$REPLAY_INPUT")
 fi
 if ! [[ "$RESOLVED_WORKERS" =~ ^[1-9][0-9]*$ ]]; then
     echo "Error: workers (-w) must be 'auto' or a positive integer (resolved: '$RESOLVED_WORKERS')."
@@ -312,7 +311,7 @@ fi
 # timeout's PID the owner and could undercount a surviving checker if timeout
 # itself were SIGKILLed.
 TIMEOUT_SECONDS=0
-if [ -n "$REPLAY_INPUT" ]; then
+if [ -n "$REPLAY_INVARIANT" ]; then
     TIMEOUT_SECONDS="$REPLAY_SECONDS"
 elif [ $TIMEOUT_MINUTES -gt 0 ]; then
     TIMEOUT_SECONDS=$((TIMEOUT_MINUTES * 60))
@@ -701,7 +700,7 @@ fi
 # Drain the process-substitution tee before printing the final status.
 wait 2>/dev/null || true
 
-if [ -n "$REPLAY_INPUT" ]; then
+if [ -n "$REPLAY_INVARIANT" ]; then
     exit "$EXIT_CODE"
 fi
 

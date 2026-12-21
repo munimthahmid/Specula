@@ -40,6 +40,7 @@ class RunModelCheckTests(unittest.TestCase):
             "scripts/tlc/run_model_check.sh",
             "scripts/tlc/PrintAvailableProcessors.java",
             "scripts/tlc/replay.py",
+            "scripts/tlc/Replay.java",
             "scripts/infra/start_background.sh",
         ):
             destination = self.root / relative
@@ -279,19 +280,23 @@ class RunModelCheckTests(unittest.TestCase):
         checker = self.bin / "warpspec"
         checker.write_text(
             """#!/usr/bin/env python3
-import os, sys
+import json, os, sys
 from pathlib import Path
-native = sys.argv[1] == "tlc"
-if not native:
-    assert "-loadTrace" in sys.argv and "-noGenerateSpecTE" in sys.argv
-    assert sys.argv[sys.argv.index("-workers") + 1] == "1"
+if sys.argv[1] != "tlc":
+    assert sys.argv[-4].endswith("/Replay.java") and sys.argv[-3] == "Bound"
+    directory = Path(sys.argv[-1]).parent
+    assert Path.cwd() != directory
     Path(os.environ["FAKE_JAVA_LOG"]).write_text("replayed")
-trace = os.environ.get("CANDIDATE" if native else "REPLAY")
-if trace:
-    Path(sys.argv[sys.argv.index("-dumpTrace") + 2]).write_text(trace)
-name = "Bound" if native else os.environ.get("REPLAY_NAME", "Bound")
-print(f"Error: Invariant {name} is violated.")
-sys.exit(12 if native else int(os.environ.get("REPLAY_EXIT", "12")))
+    (directory / "outcome").write_text(os.environ.get("OUTCOME", "confirmed"))
+    if os.environ.get("REPLAY"):
+        trace = json.loads(os.environ["REPLAY"])["counterexample"]["state"]
+        (directory / "states.json").write_text(json.dumps([row for _, row in trace]))
+    sys.exit(int(os.environ.get("REPLAY_EXIT", "0")))
+if os.environ.get("CANDIDATE"):
+    Path(sys.argv[sys.argv.index("-dumpTrace") + 2]).write_text(os.environ["CANDIDATE"])
+print("Error: Invariant", os.environ.get("VIOLATED", "Bound"), "is violated.")
+print(os.environ.get("PRINTED", ""))
+sys.exit(12)
 """
         )
         checker.chmod(0o755)
@@ -302,15 +307,16 @@ sys.exit(12 if native else int(os.environ.get("REPLAY_EXIT", "12")))
         trace = '{"counterexample":{"state":[[1,{"x":0,"items":[]}],[2,{"x":1,"items":["a"]}]]}}'
         for options, expected in (
             ({}, ""),
-            ({"REPLAY_NAME": "Other"}, "reported Other instead of Bound"),
-            ({"REPLAY": trace.replace('["a"]', '["b"]')}, "different state sequence"),
-            ({"REPLAY": trace.replace('"x":1', '"x":true')}, "different state sequence"),
-            ({"REPLAY_EXIT": "0"}, "did not report a violation"),
+            ({"OUTCOME": "state 2 satisfies Bound"}, "state 2 satisfies Bound"),
+            ({"REPLAY": trace.replace('["a"]', '["b"]')}, "JSON trace differs"),
+            ({"REPLAY": trace.replace('"x":1', '"x":true')}, "JSON trace differs"),
+            ({"REPLAY_EXIT": "1"}, "TLC exited with code 1"),
             ({"REPLAY_EXIT": "124"}, "timed out"),
             ({"REPLAY": ""}, "unconfirmed"),
         ):
             with self.subTest(expected=expected):
-                env = self.env(SPECULAR_TLC_BACKEND="warpspec", CANDIDATE=trace, REPLAY=trace)
+                printed = 'State 1: <Init>\nx = 0\nitems = {}\n\nState 2: <Next>\nx = 1\nitems = {"a"}'
+                env = self.env(SPECULAR_TLC_BACKEND="warpspec", CANDIDATE=trace, REPLAY=trace, PRINTED=printed)
                 env.update(options)
                 result = self.run_wrapper(env, "search.log", "-j", "my trace.json")
                 self.assertEqual(result.returncode, 12, result.stdout + result.stderr)
@@ -331,29 +337,20 @@ sys.exit(12 if native else int(os.environ.get("REPLAY_EXIT", "12")))
         checker = self.bin / "example"
         checker.write_text('#!/bin/sh\necho "$ORIGINAL"\nexit 12\n')
         checker.chmod(0o755)
-        (self.bin / "java").write_text('#!/bin/sh\necho "$@" > "$FAKE_JAVA_LOG"\necho "$REPLAY"\nexit 12\n')
+        self.install_trace_checker()
+        shutil.copy(self.bin / "warpspec", self.bin / "java")
         trace = "Error: Invariant Bound is violated.\nState 1: <Init>\nx = 0\n\nState 2: <Next>\nx = 2\n"
-        initial = "Error: Invariant Bound is violated by the initial state:\nx = 0\n"
-        record = initial.replace("x = 0", "/\\ x = 0\n/\\ y = [a |-> <<1, 2>>, b |-> {}]")
-        function = initial.replace("x = 0", '/\\ x = 0\n/\\ y = ("b" :> {} @@\n  "a" :> (1 :> 1 @@ 2 :> 2))')
-        for original, replay, matches in (
-            (function, record, True),
-            (function, record.replace("1, 2", "2, 1"), False),
-            (trace, trace, True),
-            (initial, initial, True),
-            (trace, trace.replace("x = 2", "x = 1"), False),
-            (trace, trace.replace("State 2", "State 3"), False),
-        ):
-            with self.subTest(original=original, replay=replay):
-                self.java_log.unlink(missing_ok=True)
-                result = self.run_wrapper(
-                    self.env(SPECULAR_TLC_BACKEND="example", ORIGINAL=original, REPLAY=replay), "check.log"
-                )
-                self.assertEqual(result.returncode, 12)
-                self.assertIn("-loadTrace json", self.java_log.read_text())
-                self.assertEqual("TLC replay: unconfirmed" in result.stdout, not matches, result.stdout)
-        adapter.write_text("prepare_backend() { REPLAY_FORMAT=none; prepare_native; }\n")
+        env = self.env(SPECULAR_TLC_BACKEND="example", ORIGINAL=trace)
+        result = self.run_wrapper(env, "check.log")
+        self.assertEqual(result.returncode, 12)
+        self.assertEqual(self.java_log.read_text(), "replayed")
+        self.assertNotIn("TLC replay:", result.stdout)
         self.java_log.unlink()
+        env["ORIGINAL"] = trace.replace("State 2", "State 3")
+        result = self.run_wrapper(env, "check.log")
+        self.assertIn("invalid state 2", result.stdout)
+        self.assertFalse(self.java_log.exists())
+        adapter.write_text("prepare_backend() { REPLAY_FORMAT=none; prepare_native; }\n")
         result = self.run_wrapper(self.env(SPECULAR_TLC_BACKEND="example", ORIGINAL=trace), "check.log")
         self.assertEqual(result.returncode, 12)
         self.assertNotIn("TLC replay:", result.stdout)
@@ -420,23 +417,48 @@ sys.exit(12 if native else int(os.environ.get("REPLAY_EXIT", "12")))
                 self.assertEqual("TLC replay: unconfirmed" in result.stdout, first == "C", result.stdout)
                 self.assertFalse(list(self.work.glob("SpecularReplay.*")))
 
-    def test_real_tlc_cannot_confirm_a_different_final_state(self) -> None:
+    def test_real_tlc_checks_the_given_path_and_invariant(self) -> None:
         self.install_real_tlc()
         self.install_trace_checker()
         self.spec.write_text(
             "---- MODULE MC ----\nEXTENDS Naturals\nVARIABLE x\n"
-            "Init == x = 0\nNext == x' = x + 1\nBound == x < 2\n====\n"
+            "Init == x = 0\nNext == IF x = 0 THEN x' = 1 \\/ x' = 2 ELSE x' = x + 2\n"
+            "Bound == x = 0\nLater == x < 3\nDisplay == [below |-> x < 3]\n"
+            "Limit == x /= 2\nStep == x' /= 2\n====\n"
         )
-        self.config.write_text("INIT Init\nNEXT Next\nINVARIANT Bound\n")
-        for last in (2, 77):
-            with self.subTest(last=last):
-                states = [[1, {"x": 0}], [2, {"x": 1}], [3, {"x": last}]]
+        original = self.spec.read_bytes()
+        for config, path, warning in (
+            ("INVARIANT Bound", [0, 2], ""),  # A search stops at 0 -> 1 instead.
+            ("INVARIANT Bound", [0, 0], "does not satisfy Next"),
+            ("INVARIANT Bound", [1], "does not satisfy Init"),
+            ("INVARIANT Bound", [0], "state 1 satisfies Bound"),
+            ("INVARIANT Limit", [0, 2], "Bound is not configured"),
+            ("INVARIANT Bound CONSTRAINT Limit", [0, 2], ""),  # TLC still checks this successor.
+            ("INVARIANT Bound", [0, 2, 4], "already fails at state 2"),
+            ("INVARIANT Later ALIAS Display", [True, True, False], "ALIAS"),
+            ("INVARIANT Later", [0, 2, 4], ""),
+            ("INVARIANT Later", [0, 1, 4], "step 2 -> 3 does not satisfy Next"),
+            ("INVARIANT Later CONSTRAINT Limit", [0, 2, 4], "state constraint excludes state 2"),
+            ("INVARIANT Later ACTION_CONSTRAINT Step", [0, 2, 4], "action constraint excludes step 1 -> 2"),
+        ):
+            with self.subTest(config=config, path=path):
+                cfg = f"INIT Init\nNEXT Next\n{config}\n"
+                self.config.write_text(cfg)
+                key = "below" if "ALIAS" in config else "x"
+                states = [[i, {key: v}] for i, v in enumerate(path, 1)]
                 trace = json.dumps({"counterexample": {"state": states}})
-                env = self.env(SPECULAR_TLC_BACKEND="warpspec", CANDIDATE=trace)
+                target = "Later" if "Later" in config else "Bound"
+                env = self.env(SPECULAR_TLC_BACKEND="warpspec", CANDIDATE=trace, VIOLATED=target)
                 result = self.run_wrapper(env, "search.log", timeout=30)
                 self.assertEqual(result.returncode, 12)
-                self.assertEqual("TLC replay: unconfirmed" in result.stdout, last == 77, result.stdout)
+                if warning:
+                    self.assertIn("TLC replay: unconfirmed", result.stdout)
+                    self.assertIn(warning, result.stdout)
+                else:
+                    self.assertNotIn("TLC replay:", result.stdout)
                 self.assertEqual((self.work / "search.log.trace.json").read_text(), trace)
+                self.assertEqual(self.config.read_text(), cfg)
+                self.assertEqual(self.spec.read_bytes(), original)
 
     def test_native_backend_defaults_allow_continue_on_a_small_budget(self) -> None:
         (self.root / "scripts/tlc/backends/example.sh").write_text("prepare_backend() { prepare_native; }\n")
