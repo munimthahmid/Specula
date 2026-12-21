@@ -69,7 +69,7 @@ from specular.agent_config import (
     codex_profile_name_error,
     load_agent_routing,
 )
-from specular.finding_reports import clear_classification
+from specular.finding_reports import CLASSIFICATION, CONFIRMATION, clear_classification, record_path
 from specular.output_index import (
     INDEX_FILENAME,
     PIPELINE_LOG_ENV,
@@ -90,13 +90,14 @@ from specular.phaselib import (
     _wc_l,
 )
 from specular.resource_summary import (
-    CLASSIFICATION_SKIPPED_LIMIT,
     RESOURCE_INVOCATION_ENV,
     RESOURCE_PHASE_ENV,
     RESOURCE_ROOT_ENV,
+    SKIPPED_STAGE_LIMITS,
     ResourceSummaryTracker,
     RunDetails,
     invalidate_summary,
+    publish_confirmation,
 )
 from specular.snapshotlib import (
     SNAPSHOT_MODE_ENV,
@@ -2595,14 +2596,8 @@ class Pipeline:
         return not self.skip_classification
 
     def _summary_validation_limits(self) -> tuple[str, ...]:
-        descriptions: tuple[tuple[str, str], ...] = (
-            ("analysis", "Source analysis was skipped."),
-            ("specgen", "Formal model generation was skipped."),
-            ("harness", "Execution trace collection was skipped."),
-            ("validation", "Trace validation and model checking were skipped."),
-            ("confirmation", "Candidate confirmation was skipped."),
-            ("classification", CLASSIFICATION_SKIPPED_LIMIT),
-            ("repair", "Automated repair follow-up was skipped."),
+        descriptions: tuple[tuple[str, str], ...] = tuple(
+            (key, text) for key, (text, _phases) in SKIPPED_STAGE_LIMITS.items()
         )
         if self.confirm_first == "only":
             # The model phases are absent by design, not skipped.
@@ -3463,11 +3458,11 @@ class Pipeline:
         pending = sum(status.startswith("PENDING REPAIR") for status in statuses)
         deferred = sum(status.startswith("DEFERRED") for status in statuses)
         pattern = re.compile(
-            r"(?m)^(Dispositions: .*? \+ )\d+ pending-repair"
-            r"( \+ \d+ incomplete)?(?: \+ \d+ deferred)?\s*$"
+            r"(?m)^((?:- )?Dispositions: .*? \+ )\d+ pending-repair"
+            r"( \+ \d+ incomplete)?(?: \+ \d+ deferred)?[ \t]*$"
         )
-        text = re.sub(r"(?m)^Pending repair: \d+[ \t]*$", f"Pending repair: {pending}", text, count=1)
-        text = re.sub(r"(?m)^Deferred: \d+[ \t]*$", f"Deferred: {deferred}", text, count=1)
+        text = re.sub(r"(?m)^(- )?Pending repair: \d+[ \t]*$", rf"\g<1>Pending repair: {pending}", text, count=1)
+        text = re.sub(r"(?m)^(- )?Deferred: \d+[ \t]*$", rf"\g<1>Deferred: {deferred}", text, count=1)
         return pattern.sub(
             lambda match: f"{match.group(1)}{pending} pending-repair{match.group(2) or ''} + {deferred} deferred",
             text,
@@ -3498,8 +3493,8 @@ class Pipeline:
                     self._atomic_replace_text(f, text)
                     log(f"  reconciled legacy deferred status: {f}")
 
-            report = Path(self.get_work_dir(n)) / "confirmed-bugs.md"
-            if not report.is_file():
+            report = record_path(Path(self.get_work_dir(n)), CONFIRMATION)
+            if report.is_symlink() or not report.is_file():
                 continue
             old_text = report.read_text()
             new_text = old_text
@@ -3511,11 +3506,16 @@ class Pipeline:
                 )
             # Recounting alone can change formatting on resume. A completed
             # classification still applies unless a disposition actually changed.
-            if new_text != old_text:
-                clear_classification(report.parent)
+            changed = new_text != old_text
             new_text = self._reconcile_disposition_counts(new_text)
             if new_text != old_text:
-                self._atomic_replace_text(report, new_text)
+                if changed and report.name == CONFIRMATION:
+                    # Drop invalidated ratings from the public table as well as the record.
+                    publish_confirmation(report.parent, n, new_text)
+                else:
+                    if changed:
+                        clear_classification(report.parent)
+                    self._atomic_replace_text(report, new_text)
                 log(f"  reconciled deferred statuses in {report}")
 
     def regenerate_ledger(self) -> None:
@@ -3541,11 +3541,13 @@ class Pipeline:
                 "",
                 f"Updated: {_date_iseconds()}",
                 "",
-                "| Request | Bug | Target | Status | Round |",
+                "| Request | Finding | Target | Status | Round |",
                 "|---------|-----|--------|--------|-------|",
             ]
             for f, is_deferred in files:
-                bug = rr_field(f, "bug_id").replace("|", "\\|")
+                # The stable finding ID matches every other report; older requests
+                # without one keep their "Bug N" label.
+                bug = (rr_field(f, "finding_id") or rr_field(f, "bug_id")).replace("|", "\\|")
                 target = rr_field(f, "target").replace("|", "\\|")
                 # Legacy versions moved an OPEN file into deferred/ without
                 # changing its frontmatter.  Location is authoritative for
@@ -4474,11 +4476,11 @@ class Pipeline:
                     line += f", {rr_invalid} invalid"
                 out.append(line)
 
-            severity = work_dir / "bug-severity.md"
+            severity = record_path(work_dir, CLASSIFICATION)
             if self.skip_classification or not severity.is_file():
                 out.append("- **Phase 4b (Bug Classification)**: SKIPPED")
             elif severity.stat().st_size > 0:
-                out.append(f"- **Phase 4b (Bug Classification)**: bug-severity.md written ({_wc_l(severity)} lines)")
+                out.append("- **Phase 4b (Bug Classification)**: completed")
             else:
                 out.append("- **Phase 4b (Bug Classification)**: empty (check log)")
 

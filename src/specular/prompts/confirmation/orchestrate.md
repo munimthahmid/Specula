@@ -80,5 +80,10 @@ loop, so use this canonical structure exactly:
 - A table headed exactly `| Entry | Finding | Status | Counts as final bug? |`, followed by one row per entry.
 - One detail section per table row, headed `## Entry N: <title>`. Number sections consecutively from 1, keep table and section order identical, and emit exactly one row and one section for each entry.
 
+Use the guide's maintainer report sections under each Entry, starting at heading
+level three. Keep the observable consequence in the title, the reproduction
+table and key output in Reproduction, and the checklist, developer-intent
+investigation and full evidence in Supporting evidence.
+
 Use zero for absent disposition categories; never omit `incomplete` or `deferred`
 from the `Dispositions:` line.

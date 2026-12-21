@@ -20,6 +20,8 @@ from pathlib import Path
 from typing import Any
 
 from specular import brief as modeling_brief
+from specular import summary_view
+from specular.finding_reports import CONFIRMATION, record_path
 
 MODES = ("only", "continue")
 DIRECTORY = "confirm-first"
@@ -49,6 +51,7 @@ _MOVED = (
     ("spec/candidates.json", "candidates.json"),
     ("confirmed-bugs.md", "confirmed-bugs.md"),
     ("spec/.candidates-cache.json", ".candidates-cache.json"),
+    (CONFIRMATION, CONFIRMATION),
 )
 
 
@@ -128,7 +131,7 @@ def unfinished(work: Path) -> list[str]:
     """Candidates the unsealed Scenario report lists as INCOMPLETE."""
     if sealed_exists(work):
         return []
-    for report in (work / "confirmed-bugs.md", work / _STAGING / "confirmed-bugs.md"):
+    for report in (record_path(work, CONFIRMATION), record_path(work / _STAGING, CONFIRMATION)):
         if _regular(report):
             try:
                 return sorted(_incomplete(report.read_text()))
@@ -164,7 +167,8 @@ def seal(work: Path) -> Sealed:
             raise SealError(f"Scenario confirmation did not produce {path.name}")
     verdicts: dict[str, dict[str, str]] = {}
     try:
-        incomplete = _incomplete(report.read_text())
+        record = current(CONFIRMATION, CONFIRMATION)
+        incomplete = _incomplete((record if _regular(record) else report).read_text())
     except (OSError, UnicodeError) as exc:
         raise SealError(f"cannot read {report}: {exc}") from exc
     for finding in _read_findings(candidates):
@@ -189,6 +193,11 @@ def seal(work: Path) -> Sealed:
             os.replace(original, staging / name)
     candidates = staging / "candidates.json"
     report = staging / "confirmed-bugs.md"
+    # The report's links are relative to the output folder; the sealed copy sits below it.
+    report.write_text(summary_view.absolute_links(report.read_text(), work))
+    record = staging / CONFIRMATION
+    if _regular(record):
+        record.write_text(summary_view.absolute_links(record.read_text(), work))
     log = work / "bug-confirmation.log"
     if _regular(log):
         shutil.copy2(log, staging / "bug-confirmation.log")
@@ -197,6 +206,7 @@ def seal(work: Path) -> Sealed:
         "brief_sha256": _brief_digest(work),
         "candidates_sha256": _sha(candidates),
         "report_sha256": _sha(report),
+        "record_sha256": _sha(record) if _regular(record) else None,
         "verdicts": verdicts,
     }
     tmp = staging / "state.json.tmp"
@@ -222,6 +232,10 @@ def load(work: Path) -> Sealed:
         path = work / relative
         if not _regular(path) or _sha(path) != state.get(key):
             raise SealError(f"{path} changed after the Scenario confirmation was sealed")
+    record = work / DIRECTORY / CONFIRMATION
+    if state.get("record_sha256") is not None or record.exists() or record.is_symlink():
+        if not _regular(record) or _sha(record) != state.get("record_sha256"):
+            raise SealError("confirmation record changed after the Scenario confirmation was sealed")
     candidates = _read_findings(work / CANDIDATES)
     statuses: dict[str, str] = {}
     for candidate in candidates:

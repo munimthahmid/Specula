@@ -72,6 +72,7 @@ class IncrementalPhase(Phase):
             return (
                 "\nThe requested confirmation batch has completed. Continue this same conversation. "
                 "Read spec/confirmation-report.md and the referenced per-finding evidence. "
+                f"Paths inside that report are relative to {ws.work_dir(target)}, not to spec/. "
                 "Handle any repair requests, revalidate affected behavior, then request another confirmation "
                 "batch only if needed. Use the completed results in the final result; do not repeat confirmation.\n"
             )

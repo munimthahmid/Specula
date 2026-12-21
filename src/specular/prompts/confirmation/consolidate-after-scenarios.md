@@ -12,6 +12,8 @@ NOT judge whether anything is a real bug — that is the confirmation step's job
   `source: "model-checking"`.
 - **Earlier Scenario candidates**: `{{scenario_candidates}}`, with their final
   verdicts in `{{scenario_report}}`.
+  Paths inside that report are relative to `{{work_dir}}`, not to the
+  report's own folder.
 
 ## The one job: match, do not filter
 For EACH model-checking finding, decide whether it is the same defect as one or

@@ -36,8 +36,9 @@ The debate index is the file `{{debate}}`. **Read it first** — it lists every 
   the dispatcher does that only after the debate reaches its final verdict.
 - Anti-sycophancy: move your verdict only on a real reason — in either direction,
   not to reach agreement.
-- Keep an up-to-date `## Reproduction result` and `## Recommendation` (they may be
-  used as the verdict body).
+- Return the complete updated maintainer report in the guide's format. Keep the
+  reproduction table, evidence and suggested fix current. This response can
+  become the final report for this finding.
 
 End your ENTIRE response with a single line:
 `VERDICT: <one of: {{canon}}>`

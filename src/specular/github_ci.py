@@ -21,7 +21,7 @@ from typing import Any
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from specular import ci_init, ci_verdict, rename_check, resumelib, runtime
+from specular import ci_init, ci_verdict, rename_check, resumelib, runtime, summary_view
 from specular.adapters.utils.run_lock import CI_EVENT_LOCK_FD_ENV
 from specular.adapters.utils.switches import exit_on_invalid as exit_on_invalid_switches
 from specular.ci_identity import check_key
@@ -30,6 +30,28 @@ from specular.ci_store import CIError, CIStore, git, read_json, write_json
 from specular.ci_workflow import INTERRUPTED_EXIT_CODES, CIPipeline, failure_result, resume_command
 from specular.pipelinelib import Pipeline, _valid_run_id
 from specular.resource_summary import format_brief_usage
+
+
+def _export_evidence_links(destination: Path, included: set[str]) -> None:
+    """Refer to evidence kept on the runner without expanding the artifact allowlist."""
+
+    def exported(match: re.Match[str]) -> str:
+        label, target = match.groups()
+        relative = target.strip("<>").partition("#")[0]
+        if not relative or relative in included or re.match(r"^(?:[a-zA-Z][\w+.-]*:|//)", relative):
+            return match[0]
+        if re.fullmatch(r"evidence \d+", label):
+            label = f"<code>{html.escape(relative)}</code>"
+        return f"{label} (on runner)"
+
+    links = re.compile(r"\[((?:\\.|[^\]\\])*)\]\((<[^>]+>|[^)\s]+)\)")
+    for filename in ("ci-report.md", "confirmed-bugs.md", "summary.md", "index.md"):
+        path = destination / filename
+        if filename in included:
+            original = path.read_text(errors="replace")
+            content = summary_view.map_prose(original, lambda line: links.sub(exported, line))
+            if content != original:
+                path.write_text(content)
 
 
 def sha(value: object) -> str:
@@ -536,10 +558,12 @@ class GitHubCI:
             work = run / target / ".specular-output"
             destination = self.reports / run_id
             destination.mkdir(exist_ok=True)
+            included: set[str] = set()
             for relative in (
                 "ci-report.md",
                 ci_verdict.FILENAME,
                 "summary.md",
+                "index.md",
                 "confirmed-bugs.md",
                 "spec/changelog.md",
                 "spec/bug-report.md",
@@ -548,6 +572,8 @@ class GitHubCI:
                     path = destination / relative
                     path.parent.mkdir(exist_ok=True)
                     shutil.copy2(work / relative, path)
+                    included.add(relative)
+            _export_evidence_links(destination, included)
             for filename in ("source.diff", "model.diff", "ci-result.json"):
                 if ci_init._regular_file(run, filename):
                     shutil.copy2(run / filename, destination / filename)

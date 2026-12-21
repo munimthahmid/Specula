@@ -13,13 +13,14 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from specular import ci_init, ci_result, ci_verdict, persistent_findings, quota, resumelib
+from specular import ci_init, ci_result, ci_verdict, persistent_findings, quota, resumelib, summary_view
 from specular.adapters.utils.policy import POLICY_BLOCKED_RC
 from specular.adapters.utils.transient import AUTH_REFRESH_FAILURE_RC, STALL_TIMEOUT_RC, TRANSIENT_FAILURE_RC
 from specular.ci_identity import check_key
 from specular.ci_inheritance import register_candidate
 from specular.ci_store import CIError, CIStore, freeze_source, git, read_json, write_json
 from specular.context_control import CONFIRMATION_REQUEST, CONFIRMATION_YIELD_RC
+from specular.finding_reports import CONFIRMATION, record_path
 from specular.output_index import BYOM_REPORT_FILENAME
 from specular.pipelinelib import CHECKER_HELP, Pipeline, _valid_run_id
 from specular.snapshotlib import load_sources
@@ -497,8 +498,10 @@ class CIPipeline(Pipeline):
                             os.environ["SPECULAR_CI_CONFIRMATION"] = previous
                     # Keep the one-shot result as evidence when ci-result later
                     # replaces the public report. No second report format.
-                    report = work / "confirmed-bugs.md"
-                    (work / "spec/confirmation-report.md").write_text(report.read_text())
+                    report = record_path(work, CONFIRMATION)
+                    (work / "spec/confirmation-report.md").write_text(
+                        summary_view.absolute_links(report.read_text(), work)
+                    )
                     if not self.dry_run:
                         # After a repair this includes the violations that kept their
                         # verdict: it stands on the repaired model, so their records follow it.

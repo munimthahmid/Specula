@@ -747,7 +747,7 @@ def test_no_isolate_keeps_one_findings_id_and_reports_phase1_reuse(baseline: tup
         ):
             assert confirmlib.run_parallel_confirmation(cfg) == 0
         assert "historical conclusion reused" in (work / "confirmed-bugs.md").read_text()
-        assert "MC-1" in (work / "confirmed-bugs.md").read_text()
+        assert "MC-1" in (work / ".confirmed-bugs.md").read_text()
 
         next_pipeline = Pipeline()
         next_pipeline.targets, next_pipeline.artifact, next_pipeline.isolate = ["T"], str(source), False

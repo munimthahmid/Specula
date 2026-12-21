@@ -8,6 +8,7 @@ from typing import Any
 
 from specular import ci_init, persistent_findings
 from specular.ci_store import CIError, read_json, write_json
+from specular.finding_reports import CONFIRMATION, record_path
 from specular.resource_summary import _confirmation_finding_statuses
 
 FILENAME = "ci-verdict.json"
@@ -87,8 +88,9 @@ def prior_findings(work: Path) -> dict[str, str]:
     """Read prior finding IDs and dispositions for rechecking."""
     if (work / FILENAME).exists() or (work / FILENAME).is_symlink():
         return {finding["id"]: finding["status"] for finding in _read(work)["findings"]}
-    if ci_init._regular_file(work, "confirmed-bugs.md"):
-        statuses = _confirmation_finding_statuses((work / "confirmed-bugs.md").read_text(), impact_only=False)
+    path = record_path(work, CONFIRMATION)
+    if ci_init._regular_file(work, path.name):
+        statuses = _confirmation_finding_statuses(path.read_text(), impact_only=False)
         if statuses is not None:
             return statuses
     return {}
@@ -143,7 +145,7 @@ def seed_issues(work: Path, old_source: Path, previous: Path) -> None:
         run_id = record["run_id"]
     else:
         findings = [
-            {"id": fid, "status": status, "evidence": "confirmed-bugs.md"}
+            {"id": fid, "status": status, "evidence": record_path(previous, CONFIRMATION).name}
             for fid, status in prior_findings(previous).items()
         ]
         run_id = "legacy"
@@ -152,9 +154,10 @@ def seed_issues(work: Path, old_source: Path, previous: Path) -> None:
 
 def from_confirmation(work: Path, run_id: str) -> str:
     """Build the initialization verdict from the canonical confirmation report."""
-    if not ci_init._regular_file(work, "confirmed-bugs.md"):
+    path = record_path(work, CONFIRMATION)
+    if not ci_init._regular_file(work, path.name):
         raise CIError("missing CI initialization confirmation report")
-    statuses = _confirmation_finding_statuses((work / "confirmed-bugs.md").read_text(), impact_only=False)
+    statuses = _confirmation_finding_statuses(path.read_text(), impact_only=False)
     if statuses is None:
         raise CIError("cannot read CI initialization finding dispositions")
     findings = persistent_findings.confirmation_findings(work, run_id)

@@ -15,6 +15,7 @@ from specular.agent_config import PHASES
 from specular.ci_identity import check_key
 from specular.ci_phase import IncrementalPhase
 from specular.ci_workflow import CIPipeline, failure_result
+from specular.context_control import CONFIRMATION_REQUEST
 from specular.phaselib import Workspace
 from specular.pipelinelib import Pipeline
 from specular.resumelib import ResumeError
@@ -95,6 +96,18 @@ class CIOptions(unittest.TestCase):
             failures = IncrementalPhase().finalize_outputs(ws, ["project"], adapter=Path("fake.sh"), dry_run=False)
         self.assertEqual(failures, [("project", 1)])
         self.assertIn("confirmation repair is unfinished", output.getvalue())
+
+    def test_completed_confirmation_names_the_folder_its_report_paths_start_from(self) -> None:
+        ws = Workspace(["project"], run_dir=self.root)
+        work = ws.work_dir("project")
+        request = work / CONFIRMATION_REQUEST
+        request.parent.mkdir(parents=True)
+        request.write_text(json.dumps({"status": "requested"}))
+        self.assertEqual(IncrementalPhase._confirmation_context(ws, "project"), "")
+        request.write_text(json.dumps({"status": "completed"}))
+        context = IncrementalPhase._confirmation_context(ws, "project")
+        self.assertIn("Read spec/confirmation-report.md", context)
+        self.assertIn(f"Paths inside that report are relative to {work}, not to spec/.", context)
 
     def test_phase_options_are_rejected_only_for_incremental_runs(self) -> None:
         for flag in PHASE_FLAGS:

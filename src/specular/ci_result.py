@@ -11,14 +11,15 @@ from typing import Any
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from specular import ci_init, ci_verdict
+from specular import ci_init, ci_verdict, summary_view
 from specular import persistent_findings as issues
 from specular.ci_store import CIError, read_json, write_json
-from specular.finding_reports import SEVERITIES
+from specular.finding_reports import CLASSIFICATION, CONFIRMATION, SEVERITIES
+from specular.resource_summary import _read_safe_file
 
 FILENAME = "spec/final-result.json"
 VERSION_KEY = "final_result_version"
-REPORTS = ("ci-report.md", "confirmed-bugs.md", "bug-severity.md", ".summary-findings.md")
+REPORTS = ("ci-report.md", "confirmed-bugs.md", ".summary-findings.md")
 
 
 def enabled(inputs: dict[str, Any]) -> bool:
@@ -49,7 +50,8 @@ def _evidence(work: Path, value: Any) -> list[str]:
             or not path.parts
             or ".." in path.parts
             or not (path.parts[0] in ci_init.ASSET_DIRS or (len(path.parts) == 1 and path.suffix == ".md"))
-            or path.as_posix() in (*REPORTS, FILENAME, ci_verdict.FILENAME)
+            or path.as_posix()
+            in (*REPORTS, "bug-severity.md", CONFIRMATION, CLASSIFICATION, FILENAME, ci_verdict.FILENAME)
             or path.as_posix().startswith((issues.DIRECTORY + "/", issues.RECEIPTS + "/"))
             or not ci_init._regular_file(work, item)
             or not (work / item).read_bytes().strip()
@@ -162,7 +164,7 @@ def _read(work: Path, source: Path, run_id: str, previous: Path | None) -> dict[
     return document
 
 
-def _reports(document: dict[str, Any]) -> dict[str, str]:
+def _reports(document: dict[str, Any], work: Path) -> dict[str, str]:
     findings = document["findings"]
     live = [f for f in findings if f["status"] in issues.LIVE]
     counts = {status: sum(f["status"] == status for f in findings) for status in ci_verdict.TERMINAL_STATUSES}
@@ -193,7 +195,7 @@ def _reports(document: dict[str, Any]) -> dict[str, str]:
             "|---|---|---|---|---|",
         ]
     )
-    fragment = [totals, "", "## Findings", ""]
+    fragment = ["See the incremental CI report for the scope of this update.", "", "## Findings", ""]
     for number, finding in enumerate(findings, 1):
         fid, status = finding["id"], finding["status"]
         kind = "Still unresolved; historical conclusion reused" if "reuse" in finding else "Current confirmation"
@@ -230,22 +232,32 @@ def _reports(document: dict[str, Any]) -> dict[str, str]:
         ]
     )
     confirmed.extend(["## Validation limits", "", *(f"- {limit}" for limit in limits)])
+    record, ratings, narrative = ("\n".join(lines) + "\n" for lines in (confirmed, severity, fragment))
+    view = summary_view.from_records(work, lambda path: _read_safe_file(work, path), record, ratings)
+    if view is None:
+        raise CIError("invalid confirmation record")
     report = [
         "# Incremental CI report",
         "",
         document["summary"],
         "",
-        f"CI verdict: **{ci_verdict.conclusion(findings)}**. {totals}",
+        f"CI verdict: **{ci_verdict.conclusion(findings)}**.",
         "",
-        "[Findings and evidence](confirmed-bugs.md) · [Severity](bug-severity.md)",
+        "[Confirmed bugs, severity and evidence](confirmed-bugs.md)",
         "",
+        *summary_view.ci_finding_details(record, view),
         "## Validation limits",
         "",
         *(f"- {limit}" for limit in limits),
     ]
-    return dict(
-        zip(REPORTS, ("\n".join(lines) + "\n" for lines in (report, confirmed, severity, fragment)), strict=True)
-    )
+    name = work.parent.name
+    return {
+        "ci-report.md": "\n".join(report) + "\n",
+        CONFIRMATION: record,
+        CLASSIFICATION: ratings,
+        "confirmed-bugs.md": summary_view.render_confirmation(name, record, view),
+        ".summary-findings.md": narrative,
+    }
 
 
 def generate(work: Path, source: Path, run_id: str, previous: Path | None) -> str:
@@ -278,7 +290,7 @@ def generate(work: Path, source: Path, run_id: str, previous: Path | None) -> st
                     "source": finding["source"],
                 }
             )
-    for filename, content in _reports(document).items():
+    for filename, content in _reports(document, work).items():
         # Replace the directory entry rather than following an output symlink.
         with tempfile.NamedTemporaryFile(mode="w", dir=work, prefix=".ci-result-", delete=False) as stream:
             temporary = Path(stream.name)
@@ -287,6 +299,8 @@ def generate(work: Path, source: Path, run_id: str, previous: Path | None) -> st
             temporary.replace(work / filename)
         finally:
             temporary.unlink(missing_ok=True)
+    # An older baseline may have supplied a standalone severity page.
+    (work / "bug-severity.md").unlink(missing_ok=True)
     write_json(work / ci_verdict.FILENAME, {"version": 1, "run_id": run_id, "findings": verdict_findings})
     return ci_verdict.finalize(work, source, run_id, previous=previous)
 

@@ -42,10 +42,11 @@ from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote_from_bytes
 
 from specular import brief as modeling_brief
-from specular import confirm_first, persistent_findings, quota, resumelib
-from specular.finding_reports import clear_classification, without_severity_fields
+from specular import confirm_first, persistent_findings, quota, resumelib, summary_view
+from specular.finding_reports import CLASSIFICATION, CONFIRMATION, record_path, unfenced, without_severity_fields
 from specular.notes import worker_notes_identity, worker_notes_section
 from specular.phaselib import (
     DEFAULT_POLICY_RETRIES,
@@ -57,6 +58,7 @@ from specular.phaselib import (
     run_agent_blocking,
 )
 from specular.prompts import render
+from specular.resource_summary import publish_confirmation
 from specular.rules import rules_identity
 from specular.skill_refs import prompt_skill_ids, stable_skill_refs
 from specular.snapshotlib import SNAPSHOT_MODE_ENV, SnapshotError, clean_git_environment, untracked_skill_links
@@ -836,6 +838,9 @@ class ConfirmConfig:
     # sealed Scenario results (confirm_first.py).
     scenarios_only: bool = False
     after_scenarios: bool = False
+    # The legacy writer stages its next record at the public path. Validate
+    # that output before replacing the record from a previous confirmation.
+    legacy_output: Path | None = None
     # Codex config profile (`codex exec -p NAME`); None = the base Codex config.
     codex_profile: str | None = None
     # Antigravity CLI project name or ID (`agy --project NAME`); None = AGY_PROJECT or default.
@@ -2357,7 +2362,7 @@ def _validate_turn_output(f: Finding, status: str | None, text: str) -> str:
 
 # Captured output can legitimately be empty. Keep it in the evidence fingerprint,
 # but require a separate test even when the logs contain output.
-_REPRO_LOG_SUFFIXES = {".log", ".stdout", ".stderr", ".out", ".err", ".output"}
+_REPRO_LOG_SUFFIXES = set(summary_view.OUTPUT_SUFFIXES)
 
 
 def _validate_final_artifacts(cfg: ConfirmConfig, f: Finding, status: str) -> None:
@@ -2650,12 +2655,18 @@ def _final_outcome(
     return Outcome(f, status, consensus, rounds, body)
 
 
-def _compose_evidence(initial: str, defenses: list[str]) -> str:
+def _compose_evidence(initial: str, defenses: list[str], agreement: str = "") -> str:
+    """Retain the complete discussion but mark the last replacement report."""
     body = _without_verdict_lines(initial)
-    additions = [_without_verdict_lines(text) for text in defenses]
-    additions = [text for text in additions if text]
-    if additions:
-        body += "\n\n## Debate addendum\n\n" + "\n\n".join(additions)
+    for defense in defenses:
+        update = _without_verdict_lines(defense)
+        if update:
+            full = update.startswith("- **Title**:") and re.search(r"(?m)^## (Impact|Reproduction)\s*$", update)
+            heading = "Final confirmation after debate" if full else "Debate addendum"
+            body += f"\n\n## {heading}\n\n{update}"
+    if agreement:
+        # The challenger can correct novelty without replacing the reproducer's report.
+        body += "\n\n## Challenger agreement\n\n" + _without_verdict_lines(agreement)
     return body
 
 
@@ -2926,7 +2937,7 @@ def run_finding(cfg: ConfirmConfig, f: Finding, *, _lease: _FindingLease | None 
                     a_verdict,
                     True,
                     rnd,
-                    _compose_evidence(initial_text, [*defenses, b_text]),
+                    _compose_evidence(initial_text, defenses, b_text),
                     lease=lease,
                     worker_turn=a_turn,
                 )
@@ -4214,7 +4225,7 @@ def _legacy_rr_report_identity(
     independently name the same stable Finding ID. Anything less fails closed
     so switching confirmation modes cannot silently create a duplicate OPEN.
     """
-    report = cfg.ws.work_dir(cfg.name) / "confirmed-bugs.md"
+    report = cfg.legacy_output or record_path(cfg.ws.work_dir(cfg.name), CONFIRMATION)
     if report.is_symlink():
         raise InvalidRepairRequest(f"cannot migrate legacy repair {rid}: confirmed-bugs.md is missing or unsafe")
     if not report.is_file():
@@ -4361,7 +4372,7 @@ def _ensure_rr_stable_identities(
 
 def validate_report_repair_references(cfg: ConfirmConfig) -> None:
     """Validate canonical report links against RR location and lifecycle state."""
-    report = cfg.ws.work_dir(cfg.name) / "confirmed-bugs.md"
+    report = cfg.legacy_output or record_path(cfg.ws.work_dir(cfg.name), CONFIRMATION)
     if report.is_symlink() or not report.is_file():
         raise InvalidRepairRequest("confirmed-bugs.md is missing or unsafe")
     text = report.read_text()
@@ -5171,7 +5182,8 @@ def _consolidate_after_scenarios(cfg: ConfirmConfig) -> None:
                 name=cfg.name,
                 mc_src=mc_src,
                 scenario_candidates=str(wd / confirm_first.CANDIDATES),
-                scenario_report=str(wd / confirm_first.REPORT),
+                scenario_report=str(record_path(wd / confirm_first.DIRECTORY, CONFIRMATION)),
+                work_dir=str(wd),
                 out=str(raw),
                 validation_workflow_skill=prompt_skill_ids("validation-workflow"),
             )
@@ -5219,27 +5231,8 @@ def _consolidate_after_scenarios(cfg: ConfirmConfig) -> None:
 
 
 def _novelty(body: str) -> str:
-    """Parse the Reproducer's per-bug Novelty: NEW / PARTIALLY KNOWN /
-    KNOWN-unfixed / KNOWN-fixed. Missing claims stay UNKNOWN; absence is not
-    evidence that a bug is new."""
-    claims = re.findall(r"(?im)^\s*-?\s*\*\*Novelty\*\*:\s*([^\r\n]+)", body)
-    if not claims:
-        return "UNKNOWN"
-    claim = claims[-1]
-    kind = re.match(r"\s*(NEW|KNOWN|PARTIALLY[ -]KNOWN)\b", claim, re.IGNORECASE)
-    if not kind:
-        return "UNKNOWN"
-    if kind.group(1).upper() == "NEW":
-        return "NEW"
-    if kind.group(1).upper().startswith("PARTIALLY"):
-        # A partial claim must name what is already known.
-        return "PARTIALLY KNOWN" if re.search(r"cite:\s*\S", claim, re.IGNORECASE) else "UNKNOWN"
-    # Bind fix-status to the same (last) Novelty declaration. An older claim's
-    # metadata must not leak into a debate correction.
-    fix = re.search(r"fix-status:\s*(unfixed|fixed)", claim, re.IGNORECASE)
-    if not fix:
-        return "UNKNOWN"
-    return "KNOWN-fixed" if fix.group(1).lower() == "fixed" else "KNOWN-unfixed"
+    current = summary_view.current_result(unfenced(body))
+    return summary_view.novelty(summary_view.prior_report(current))
 
 
 def _report_body(body: str) -> str:
@@ -5254,6 +5247,107 @@ def _report_body(body: str) -> str:
             line = "\\" + line
         lines.append(line)
     return "\n".join(lines).strip()
+
+
+_REPAIR_CONFIRMATION_RE = re.compile(r"(?m)^## Phase 4 confirmation after repair round (\d+)[ \t]*$")
+_FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+_HEADING_RE = re.compile(r"^(#{1,6})(?=[ \t]|$)")
+
+
+def _nested_headings(text: str) -> str:
+    """Nest agent headings under the entry heading: the shallowest becomes ``###``.
+
+    Fenced code is left alone, so shell comments are not taken for headings.
+    Text that is already nested is unchanged, so rendering twice is stable.
+    """
+    lines = text.splitlines()
+    fence: str | None = None
+    headings: list[int] = []
+    for index, line in enumerate(lines):
+        marker = _FENCE_RE.match(line)
+        if marker is not None:
+            char = marker.group(1)[0]
+            if fence is None:
+                fence = char
+            elif fence == char:
+                fence = None
+            continue
+        if fence is None and _HEADING_RE.match(line):
+            headings.append(index)
+    if not headings:
+        return text
+    shift = 3 - min(len(_HEADING_RE.match(lines[i]).group(1)) for i in headings)  # type: ignore[union-attr]
+    if shift <= 0:
+        return text
+    for index in headings:
+        level = len(_HEADING_RE.match(lines[index]).group(1))  # type: ignore[union-attr]
+        lines[index] = "#" * min(6, level + shift) + lines[index][level:]
+    return "\n".join(lines)
+
+
+def _relative_paths(text: str, work_dir: Path) -> str:
+    """Write paths inside the output folder relative to the report, which sits at its top.
+
+    Code keeps its absolute paths: a command there often runs from another folder.
+    """
+    roots = [
+        re.compile(re.escape(root) + r"(?:/|(?![\w.-]))")
+        for root in dict.fromkeys((str(work_dir.absolute()), str(work_dir.resolve())))
+    ]
+
+    def relative(prose: str) -> str:
+        for root in roots:
+            prose = root.sub(lambda m: "" if m.group(0).endswith("/") else ".", prose)
+        return prose
+
+    return summary_view.map_prose(text, relative)
+
+
+def _plain_file(work_dir: Path, relative: Path) -> bool:
+    """A regular file reached from the output folder without following a symlink."""
+    current = work_dir
+    for part in relative.parts:
+        current /= part
+        if current.is_symlink():
+            return False
+    return current.is_file()
+
+
+def _rendered_entry_body(body: str, work_dir: Path) -> str:
+    """The entry's evidence as a reader sees it.
+
+    After a repair round the stored body holds the earlier investigation, the
+    repair evidence and the new confirmation, in that order. The new
+    confirmation is the result; the rest is labelled above it, which keeps the
+    current Source and Novelty claims last for every parser that reads them.
+    """
+    text = _relative_paths(body, work_dir)
+    rounds = list(_REPAIR_CONFIRMATION_RE.finditer(text))
+    if not rounds:
+        return _nested_headings(_report_body(text))
+    last = rounds[-1]
+    earlier = _nested_headings(_report_body(text[: last.start()]))
+    current = _nested_headings(_report_body(text[last.end() :]))
+    parts = []
+    if earlier:
+        parts += [f"Earlier investigation and repair evidence, before repair round {last.group(1)}:", "", earlier, ""]
+    parts += [f"Result after repair round {last.group(1)}:", "", current]
+    return "\n".join(parts).strip()
+
+
+def _entry_files(work_dir: Path, finding: Finding, files: list[Path]) -> list[str]:
+    """Links to the finding's own evidence files that exist, relative to the report."""
+    links: list[str] = []
+    fdir = Path("confirmation") / finding.id
+    for name, label in (("investigation.md", "investigation"), ("issue.json", "record")):
+        if _plain_file(work_dir, fdir / name):
+            links.append(f"[{label}](<{fdir / name}>)")
+    prefix = f"test_bug{finding.id}_"
+    for path in sorted(files, key=lambda p: summary_view.is_output(p.name)):
+        label = path.name.removeprefix(prefix).encode("utf-8", errors="replace").decode()
+        label = label.replace("[", "\\[").replace("]", "\\]").replace("\n", " ")
+        links.append(f"[{label}](<{quote_from_bytes(os.fsencode(path.relative_to(work_dir)))}>)")
+    return links
 
 
 def _label_historical_verdict(finding: Finding) -> None:
@@ -5277,12 +5371,7 @@ def _label_historical_verdict(finding: Finding) -> None:
 
 
 def aggregate(cfg: ConfirmConfig, outcomes: list[Outcome]) -> None:
-    """Write the phase's confirmed-bugs.md from the per-finding outcomes. This is
-    the canonical Phase-4 deliverable the classification phase (Phase 4b) and the
-    repair loop read; A/B isolation is handled by the run dir, not by a separate
-    filename. Headers are ``## Entry N:`` (integer N, table order) so Phase 4b's
-    "one row per entry header" parsing aligns; the finding id (MC-1 / CR-2) is
-    carried as a body field and a table column."""
+    """Preserve every verdict for repair and classification and publish a separate bug list."""
     report = cfg.ws.work_dir(cfg.name) / "confirmed-bugs.md"
 
     def effective_status(outcome: Outcome) -> str:
@@ -5320,23 +5409,39 @@ def aggregate(cfg: ConfirmConfig, outcomes: list[Outcome]) -> None:
     env_limited = [o for o, status in effective if status == "ENV_LIMITED"]
     masked = [o for o, status in effective if status == "MASKED"]
 
-    lines = [f"# Confirmation Report — {cfg.name}", "", "## Final Result", ""]
+    work_dir = cfg.ws.work_dir(cfg.name)
+    lines = [
+        f"# Confirmation Report — {cfg.name}",
+        "",
+        "The full investigation of every finding. For a short overview, read [summary.md](summary.md).",
+        "",
+        "## Final Result",
+        "",
+    ]
     split = (
         f"Reproduced bugs: {len(reproduced)} = {n_new} NEW + {n_partial} PARTIALLY KNOWN"
         f" + {n_known_unfixed} KNOWN-unfixed + {n_known_fixed} KNOWN-fixed + {n_unknown} UNKNOWN"
     )
+    count_start = len(lines)
     lines.append(split)
     # The "finding" tier — real defects that are not confirmed live bugs: real but
     # only triggerable in production (env-limited), or a real anomaly whose
     # consequence a safeguard currently masks. Reported separately so they are
     # neither miscounted as bugs nor lost as false positives.
-    lines.append(f"Masked live findings: {len(masked)}")
-    lines.append(f"Env-limited findings: {len(env_limited)}")
-    lines.append(f"False positives: {status_counts['FALSE POSITIVE']}")
-    lines.append(f"Dropped: {status_counts['DROPPED']}")
-    lines.append(f"Needs more info: {status_counts['NEEDS MORE INFO']}")
+    # Zero counts are left out for readers; the Dispositions line below still
+    # states every category. Pending repair and Deferred always stay, because the
+    # repair loop rewrites those two lines in place.
+    optional_counts = (
+        ("Masked live findings", len(masked)),
+        ("Env-limited findings", len(env_limited)),
+        ("False positives", status_counts["FALSE POSITIVE"]),
+        ("Dropped", status_counts["DROPPED"]),
+        ("Needs more info", status_counts["NEEDS MORE INFO"]),
+    )
+    lines += [f"{label}: {count}" for label, count in optional_counts if count]
     lines.append(f"Pending repair: {status_counts['PENDING REPAIR']}")
-    lines.append(f"Incomplete: {len(incomplete)}")
+    if incomplete:
+        lines.append(f"Incomplete: {len(incomplete)}")
     lines.append(f"Deferred: {deferred_count}")
     lines.append(f"Total disposition entries: {len(outcomes)}")
     lines.append(
@@ -5346,10 +5451,12 @@ def aggregate(cfg: ConfirmConfig, outcomes: list[Outcome]) -> None:
         f" + {status_counts['DROPPED']} dropped + {status_counts['PENDING REPAIR']} pending-repair"
         f" + {len(incomplete)} incomplete + {deferred_count} deferred"
     )
+    # One item per count, so Markdown does not run them into one paragraph.
+    lines[count_start:] = [f"- {line}" for line in lines[count_start:]]
     lines.append("")
     lines.append("| Entry | Finding | Status | Counts as final bug? |")
     lines.append("|---|---|---|---|")
-    for o, status in effective:
+    for index, (o, status) in enumerate(effective, 1):
         if status == "DEFERRED":
             rendered_status = f"DEFERRED (repair loop exhausted; {o.rr} in deferred/)"
         elif status == "FALSE POSITIVE" and o.status == "PENDING REPAIR":
@@ -5358,9 +5465,10 @@ def aggregate(cfg: ConfirmConfig, outcomes: list[Outcome]) -> None:
             rr = f" ({o.rr})" if o.rr else ""
             rendered_status = f"{status}{rr}"
         counts = "yes" if status == "REPRODUCED" else "no"
-        lines.append(f"| {o.bug_no} | {o.finding.id} | {rendered_status} | {counts} |")
+        lines.append(f"| {o.bug_no or index} | {o.finding.id} | {rendered_status} | {counts} |")
     lines.append("")
-    for o, status in effective:
+    evidence = summary_view.reproduction_files(work_dir, {o.finding.id for o in outcomes})
+    for index, (o, status) in enumerate(effective, 1):
         if status == "DEFERRED":
             rendered_status = f"DEFERRED (repair loop exhausted; {o.rr} in deferred/)"
         elif status == "FALSE POSITIVE" and o.status == "PENDING REPAIR":
@@ -5368,27 +5476,40 @@ def aggregate(cfg: ConfirmConfig, outcomes: list[Outcome]) -> None:
         else:
             rr = f" ({o.rr})" if o.rr else ""
             rendered_status = f"{status}{rr}"
-        title = re.sub(r"[\r\n]+", " ", str(o.finding.data.get("title", ""))).strip()
-        lines.append(f"## Entry {o.bug_no}: {title}")
+        # A confirmed title describes the observed consequence, which can differ
+        # from the candidate hypothesis. Legacy workers only carry a candidate title.
+        title = " ".join(str(o.finding.data.get("title", "")).split()) or o.finding.id
+        current = summary_view.current_result(o.body)
+        headline = re.match(r"\s*- \*\*Title\*\*:[ \t]*([^\r\n]+)", current)
+        body = o.body
+        if headline and headline[1].strip():
+            title = " ".join(headline[1].split())
+            body = o.body[: len(o.body) - len(current)] + current[headline.end() :]
+        lines.append(f"## Entry {o.bug_no or index}: {title}")
         lines.append("")
         lines.append(f"- **Finding ID**: {o.finding.id}")
         lines.append(f"- **Status**: {rendered_status}")
-        debate_summary = (
-            "not run" if o.rounds == 0 else (f"{'consensus' if o.consensus else 'NO CONSENSUS'} in {o.rounds} round(s)")
-        )
-        lines.append(f"- **Debate**: {debate_summary}")
-        lines.append(f"- **Transcript**: {o.finding.fdir / 'debate.md'}")
-        lines.append("")
-        lines.append(_report_body(o.body))
+        files = _entry_files(work_dir, o.finding, evidence[o.finding.id])
+        if o.rounds:
+            verdict = "consensus" if o.consensus else "NO CONSENSUS"
+            lines.append(f"- **Debate**: {verdict} in {o.rounds} round(s)")
+            if _plain_file(work_dir, Path("confirmation") / o.finding.id / "debate.md"):
+                files.append(f"[debate](<confirmation/{o.finding.id}/debate.md>)")
+        rendered = _rendered_entry_body(body, work_dir)
+        if not rendered.startswith("- **Source**:"):
+            lines.append("")
+        lines.append(rendered)
+        if files:
+            if not re.search(r"(?im)^#{3,6} Supporting evidence[ \t]*$", unfenced(rendered)):
+                lines += ["", "### Supporting evidence"]
+            lines += ["", f"- **Files**: {' · '.join(files)}"]
         lines.append("")
         lines.append("---")
         lines.append("")
     content = "\n".join(lines)
     if report.is_symlink():
         raise ConfirmationFailed("cannot replace a symlinked confirmation report")
-    if not report.is_file() or report.read_text(errors="replace") != content:
-        clear_classification(report.parent)
-    report.write_text(content)
+    publish_confirmation(work_dir, cfg.name, content)
     for outcome in outcomes:
         _label_historical_verdict(outcome.finding)
     _log(f"\nWrote {report}  ({len(outcomes)} findings, {len(reproduced)} reproduced)")
@@ -5433,7 +5554,7 @@ def _prior_report_catalog(cfg: ConfirmConfig) -> tuple[list[dict[str, Any]], lis
     missing evidence from the canonical report so it can preserve the same
     findings while dispatching only the current MC violations.
     """
-    report = cfg.ws.work_dir(cfg.name) / "confirmed-bugs.md"
+    report = record_path(cfg.ws.work_dir(cfg.name), CONFIRMATION)
     if report.is_symlink() or not report.is_file():
         return [], []
     text = report.read_text()
@@ -5496,7 +5617,7 @@ def _prior_report_catalog(cfg: ConfirmConfig) -> tuple[list[dict[str, Any]], lis
             line
             for line in block.splitlines()
             if not re.match(
-                r"^\s*-\s*\*\*(?:Finding ID|Status|Debate|Transcript)\*\*:",
+                r"^\s*-\s*\*\*(?:Finding ID|Status|Debate|Transcript|Files)\*\*:",
                 line,
                 re.I,
             )
@@ -5701,10 +5822,13 @@ def run_parallel_confirmation(cfg: ConfirmConfig, *, retain_rate_limited_state: 
 def _withhold(cfg: ConfirmConfig, reason: str, code: int = 1) -> int:
     """Remove a stale deliverable and return an actionable failure code."""
     reports = [
+        cfg.ws.work_dir(cfg.name) / CONFIRMATION,
+        cfg.ws.work_dir(cfg.name) / CLASSIFICATION,
         cfg.ws.work_dir(cfg.name) / "confirmed-bugs.md",
         cfg.ws.work_dir(cfg.name) / "spec" / "confirmed-bugs.md",
         cfg.ws.work_dir(cfg.name) / "bug-severity.md",
         cfg.ws.work_dir(cfg.name) / ".summary-findings.md",
+        cfg.ws.work_dir(cfg.name) / "summary.md",
     ]
     # A repair pass updates a cumulative deliverable. If preparation itself
     # fails, the already-confirmed report remains the valid last-known result.

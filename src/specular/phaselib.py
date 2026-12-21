@@ -49,7 +49,14 @@ from specular.adapters.utils.switches import on as switch_on
 from specular.adapters.utils.transient import AUTH_REFRESH_FAILURE_RC, STALL_TIMEOUT_RC, TRANSIENT_FAILURE_RC
 from specular.agent_config import codex_profile_name_error
 from specular.context_control import CONFIRMATION_YIELD_RC, CONTEXT_CONTROL_PHASES
-from specular.finding_reports import clear_classification, severity_report_issue, without_severity_fields
+from specular.finding_reports import (
+    CLASSIFICATION,
+    CONFIRMATION,
+    clear_classification,
+    record_path,
+    severity_report_issue,
+    without_severity_fields,
+)
 from specular.notes import notes_section
 from specular.output_index import BYOM_REPORT_FILENAME, PIPELINE_LOG_ENV, is_safe_target_name, write_target_index
 from specular.policy_recovery import Ladder, Step
@@ -63,7 +70,10 @@ from specular.resource_summary import (
     _read_safe_file,
     findings_fragment_issue,
     invalidate_summary,
+    publish_classified_report,
+    publish_confirmation,
     publish_findings_summary,
+    write_unrated_report,
 )
 from specular.rules import rules_block, with_rules
 from specular.skill_refs import materialize_skill_refs, prompt_skill_ids
@@ -884,7 +894,11 @@ class Phase:
     def invalidate_target_output(self, ws: Workspace, name: str) -> None:
         """Remove user-facing output that is stale while a target is unfinished."""
 
-    def publish_target_output(self, ws: Workspace, name: str) -> None:
+    def discard_target_output(self, ws: Workspace, name: str, snapshot: Any) -> None:
+        """Remove unpublished results after failure or interruption."""
+        self.invalidate_target_output(ws, name)
+
+    def publish_target_output(self, ws: Workspace, name: str, snapshot: Any) -> None:
         """Publish user-facing output after target results pass validation."""
 
     def summarize(self, ws: Workspace, names: list[str]) -> None:
@@ -1687,7 +1701,7 @@ class Phase:
                 if not dry_run:
                     for name in sorted(started_names):
                         try:
-                            self.invalidate_target_output(ws, name)
+                            self.discard_target_output(ws, name, integrity_snapshot)
                         except (OSError, UnicodeError, ValueError) as exc:
                             print(f"ERROR: cannot invalidate output for {name}: {exc}")
                     _refresh_target_indexes(ws, names)
@@ -1731,7 +1745,7 @@ class Phase:
                         publish_required = not stat.S_ISREG(summary_info.st_mode)
                 if publish_required:
                     try:
-                        self.publish_target_output(ws, name)
+                        self.publish_target_output(ws, name, integrity_snapshot)
                     except (OSError, UnicodeError, ValueError) as exc:
                         finalized.append((name, 1))
                         invalid_names.add(name)
@@ -1748,7 +1762,7 @@ class Phase:
 
             for name in sorted(started_names - published_names):
                 try:
-                    self.invalidate_target_output(ws, name)
+                    self.discard_target_output(ws, name, integrity_snapshot)
                 except (OSError, UnicodeError, ValueError) as exc:
                     finalized.append((name, 1))
                     print(f"ERROR: cannot invalidate output for {name}: {exc}")
@@ -3052,10 +3066,8 @@ class BugClassificationPhase(Phase):
     title = "Specular — Bug Classification Batch Runner"
     usage = r"""
 Batch launcher: spawn one agent per target system for Phase 4b final reporting.
-Each agent reads the confirmed-bugs.md produced by Phase 4a (bug-confirmation),
-writes bug-severity.md, then writes .summary-findings.md for the user-facing
-summary. No new analysis, no repro work, and no modification to
-confirmed-bugs.md.
+Classify the full confirmation record without changing its findings.
+Specular adds ratings and impact explanations to confirmed-bugs.md and updates summary.md.
 
 Usage:
   specular classify [options] "name" [...]
@@ -3078,7 +3090,7 @@ Options:
   --agy-project=NAME  Antigravity CLI project name or ID (default: AGY_PROJECT; agy only)
 
 Prerequisites:
-  - Confirmed bug report at <name>/confirmed-bugs.md (from Phase 4a)
+  - A completed confirmation phase for each target
 
 """
     check_header = "Checking prerequisites..."
@@ -3093,7 +3105,7 @@ Prerequisites:
     def check(self, ws: Workspace, names: list[str]) -> bool:
         ok = True
         for name in names:
-            cb = ws.work_dir(name) / "confirmed-bugs.md"
+            cb = record_path(ws.work_dir(name), CONFIRMATION)
             line = f"  {name:<20}"
             try:
                 present = bool(_read_safe_file(cb.parent, cb))
@@ -3126,16 +3138,17 @@ You are completing the Phase 4 final reports for **{name}**.
 
 ## Input
 
-- **Confirmed bug report (from Phase 4a)**: {wd}/confirmed-bugs.md
+- **Full confirmation record (from Phase 4a)**: {record_path(wd, CONFIRMATION)}
+- Use this exact input path for every reference to the confirmation record in the guide. The reader-facing report omits unconfirmed entries.
 
 ## Output
 
-- **Severity classification**: {wd}/bug-severity.md (you create this file)
+- **Severity classification**: {wd}/{CLASSIFICATION} (write the full internal table here)
 - **Findings summary fragment**: {wd}/.summary-findings.md (you create this file)
 
 ## Methodology
 
-Use the installed Specular skill {prompt_skill_ids("bug-classification")}. Read it in full and follow it exactly — it is the single source of methodology. For bug-severity.md, assign a four-tier Severity only to `REPRODUCED`, `ENV_LIMITED`, and `MASKED`; use `—` for `FALSE POSITIVE`, `NEEDS MORE INFO`, `DROPPED`, `PENDING REPAIR`, `DEFERRED`, and `INCOMPLETE`. Keep reproduced bugs, finding-tier entries, and no-severity dispositions separate in the mandatory Summary. Complete and validate bug-severity.md before starting .summary-findings.md. The findings summary must not contain severity classifications, internal reproduction levels, URLs, or Markdown links. Do not modify confirmed-bugs.md or any Status field.
+Use the installed Specular skill {prompt_skill_ids("bug-classification")}. Read it in full and follow it exactly — it is the single source of methodology. For .bug-severity.md, assign a four-tier Severity only to `REPRODUCED`, `ENV_LIMITED`, and `MASKED`; use `—` for `FALSE POSITIVE`, `NEEDS MORE INFO`, `DROPPED`, `PENDING REPAIR`, `DEFERRED`, and `INCOMPLETE`. Keep reproduced bugs, finding-tier entries, and no-severity dispositions separate in the mandatory Summary. Complete and validate .bug-severity.md before starting .summary-findings.md. The findings summary must not contain severity classifications, internal reproduction levels, URLs, or Markdown links. Do not modify either confirmation file or any Status field. Specular adds your validated ratings to the public confirmed-bugs.md.
 
 Do everything the skill specifies. Do not add, relax, or override any step here.
 """
@@ -3167,10 +3180,20 @@ Compare the supplied artifacts with the final workspace, explain what was reused
 
     def capture_output_integrity(
         self, ws: Workspace, names: list[str], *, adapter: Path, dry_run: bool
-    ) -> dict[str, str]:
+    ) -> dict[str, dict[str, str]]:
         if dry_run:
             return {}
-        return {name: _read_safe_file(ws.work_dir(name), ws.work_dir(name) / "confirmed-bugs.md") for name in names}
+        snapshot = {}
+        for name in names:
+            work = ws.work_dir(name)
+            record = record_path(work, CONFIRMATION)
+            public = work / "confirmed-bugs.md"
+            content = _read_safe_file(work, record)
+            if record.name == CONFIRMATION and not public.exists() and not public.is_symlink():
+                # Confirmation may have been interrupted between the two atomic writes.
+                write_unrated_report(work, name, content)
+            snapshot[name] = {record.name: content, public.name: _read_safe_file(work, public)}
+        return snapshot
 
     def audit_output_integrity(
         self, ws: Workspace, names: list[str], snapshot: Any, *, adapter: Path, dry_run: bool
@@ -3180,15 +3203,20 @@ Compare the supplied artifacts with the final workspace, explain what was reused
             return failures
         for name in names:
             work = ws.work_dir(name)
-            report = work / "confirmed-bugs.md"
+            before = snapshot[name]
             with contextlib.suppress(OSError, UnicodeError):
-                if _read_safe_file(work, report) == snapshot[name]:
+                if record_path(work, CONFIRMATION).name in before and all(
+                    _read_safe_file(work, work / key) == value for key, value in before.items()
+                ):
                     continue
             print(f"  {name}: classification changed read-only confirmed-bugs.md")
             failures.append((name, 1))
             try:
-                _atomic_write(work, report, snapshot[name])
                 clear_classification(work)
+                if CONFIRMATION not in before:
+                    (work / CONFIRMATION).unlink(missing_ok=True)
+                for key, value in before.items():
+                    _atomic_write(work, work / key, value)
             except OSError as exc:
                 print(f"  {name}: could not restore confirmation outputs: {exc}")
         return failures
@@ -3196,7 +3224,14 @@ Compare the supplied artifacts with the final workspace, explain what was reused
     def invalidate_target_output(self, ws: Workspace, name: str) -> None:
         invalidate_summary(ws.work_dir(name), ws.run_dir if ws.run_dir is not None else ws.cwd)
 
-    def publish_target_output(self, ws: Workspace, name: str) -> None:
+    def discard_target_output(self, ws: Workspace, name: str, snapshot: Any) -> None:
+        self.invalidate_target_output(ws, name)
+        work = ws.work_dir(name)
+        record = work / CONFIRMATION
+        if record.is_file():
+            write_unrated_report(work, name, _read_safe_file(work, record))
+
+    def publish_target_output(self, ws: Workspace, name: str, snapshot: Any) -> None:
         publish_findings_summary(
             name,
             ws.work_dir(name),
@@ -3217,34 +3252,36 @@ Compare the supplied artifacts with the final workspace, explain what was reused
         for name in names:
             issues: list[str] = []
             work = ws.work_dir(name)
-            report = work / "bug-severity.md"
+            report = record_path(work, CLASSIFICATION)
+            report_text = ""
             try:
-                confirmed_text = _read_safe_file(work, work / "confirmed-bugs.md")
+                confirmed_text = _read_safe_file(work, record_path(work, CONFIRMATION))
             except (OSError, UnicodeError):
                 issues.append("confirmed-bugs.md is unreadable")
                 confirmed_text = ""
             try:
                 report_info = report.lstat()
             except OSError:
-                issues.append("bug-severity.md missing")
+                issues.append(f"{CLASSIFICATION} missing")
             else:
                 if not stat.S_ISREG(report_info.st_mode):
-                    issues.append("bug-severity.md is not a regular file")
+                    issues.append(f"{report.name} is not a regular file")
                 else:
                     try:
                         report_text = _read_safe_file(work, report)
                     except (OSError, UnicodeError):
-                        issues.append("bug-severity.md unreadable")
+                        issues.append(f"{report.name} unreadable")
                     else:
                         issue = severity_report_issue(report_text, confirmed_text) if report_text.strip() else "empty"
                         if issue:
-                            issues.append(f"bug-severity.md {issue}")
+                            issues.append(f"{report.name} {issue}")
                             # Keep diagnostics out of the index of final reports.
                             try:
                                 report.replace(work / "bug-severity.invalid.md")
                             except OSError as exc:
                                 issues.append(f"cannot set aside invalid report: {exc}")
 
+            fragment_text = ""
             fragment_issue: str | None = None
             fragment = ws.work_dir(name) / ".summary-findings.md"
             try:
@@ -3286,6 +3323,13 @@ Compare the supplied artifacts with the final workspace, explain what was reused
                         else:
                             if not byom_report_text.strip():
                                 issues.append(f"{BYOM_REPORT_FILENAME} empty")
+            if not issues:
+                try:
+                    publish_classified_report(
+                        work, name, confirmed_text, report_text, fragment_text if not fragment_issue else None
+                    )
+                except (OSError, ValueError) as exc:
+                    issues.append(f"cannot publish classified bug report: {exc}")
             if issues:
                 print(f"  {name}: Phase 4b output invalid ({'; '.join(issues)})")
                 failures.append((name, 1))
@@ -3298,7 +3342,7 @@ Compare the supplied artifacts with the final workspace, explain what was reused
         print("========================================")
         for name in names:
             wd = ws.work_dir(name)
-            report = wd / "bug-severity.md"
+            report = record_path(wd, CLASSIFICATION)
             summary = wd / ".summary-findings.md"
             try:
                 report_info = report.lstat()
@@ -3315,21 +3359,10 @@ Compare the supplied artifacts with the final workspace, explain what was reused
             )
             if report_info is not None and stat.S_ISREG(report_info.st_mode) and report_info.st_size > 0:
                 text = report.read_text(errors="replace")  # bash grep is byte-safe
-                total = _grep_num(text, "- Total entries:")
                 bugs = _grep_num(text, "- Reproduced bugs:")
-                findings = _grep_num(text, "- Severity-bearing findings:")
-                critical = _grep_num(text, "- Critical:")
-                high = _grep_num(text, "- High:")
-                medium = _grep_num(text, "- Medium:")
-                low = _grep_num(text, "- Low:")
-                dispositions = _grep_num(text, "- No-severity dispositions:")
-                print(
-                    f"  {name}: entries={total}  bugs={bugs} findings={findings}  "
-                    f"C={critical} H={high} M={medium} L={low}  dispositions={dispositions}  "
-                    f"summary={summary_state}"
-                )
+                print(f"  {name}: confirmed bugs={bugs}  summary={summary_state}")
             elif report_info is not None and stat.S_ISREG(report_info.st_mode):
-                print(f"  {name}: bug-severity.md empty (check log)")
+                print(f"  {name}: classification empty (check log)")
             else:
                 print(f"  {name}: (no report — check log)")
 
@@ -3760,6 +3793,29 @@ Prerequisites:
                 print(f"  FAILED  {name}: next-phase prerequisites not met (exit {rc})")
         return self._failure_code(failures + handoff_failures)
 
+    def publish_target_output(self, ws: Workspace, name: str, snapshot: Any) -> None:
+        if not ws.opts.get("legacy"):
+            return
+        # The legacy writer replaces the public page with its raw confirmation.
+        # Compare against the page as it was before the worker started.
+        work = ws.work_dir(name)
+        raw = _read_safe_file(work, work / "confirmed-bugs.md")
+        previous = snapshot[name]["reports"].get("confirmed-bugs.md")
+        publish_confirmation(work, name, without_severity_fields(raw), previous_public=previous)
+
+    def discard_target_output(self, ws: Workspace, name: str, snapshot: Any) -> None:
+        # Legacy confirmation writes directly to the public fallback path.
+        # A failed replacement must never become the input to classification or CI.
+        if not ws.opts.get("legacy"):
+            return
+        work = ws.work_dir(name)
+        for filename, previous in snapshot[name]["reports"].items():
+            path = work / filename
+            if previous is None:
+                path.unlink(missing_ok=True)
+            else:
+                _atomic_write(work, path, previous)
+
     def finalize_outputs(
         self,
         ws: Workspace,
@@ -3795,7 +3851,23 @@ Prerequisites:
         snapshots: dict[str, Any] = {}
         for name in names:
             cfg = ConfirmConfig(name=name, ws=ws, adapter=adapter)
-            snapshots[name] = snapshot_terminal_rr_audit(cfg)
+            work = ws.work_dir(name)
+            reports: dict[str, str | None] = {}
+            for filename in (
+                CONFIRMATION,
+                "confirmed-bugs.md",
+                CLASSIFICATION,
+                "bug-severity.md",
+                ".summary-findings.md",
+                "summary.md",
+            ):
+                path = work / filename
+                if not path.exists() and not path.is_symlink():
+                    reports[filename] = None
+                else:
+                    with contextlib.suppress(OSError, UnicodeError):
+                        reports[filename] = _read_safe_file(work, path)
+            snapshots[name] = {"repairs": snapshot_terminal_rr_audit(cfg), "reports": reports}
         return snapshots
 
     def audit_output_integrity(
@@ -3815,7 +3887,7 @@ Prerequisites:
         for name in names:
             cfg = ConfirmConfig(name=name, ws=ws, adapter=adapter)
             try:
-                violations = restore_terminal_rr_audit(cfg, snapshot.get(name, {}))
+                violations = restore_terminal_rr_audit(cfg, snapshot[name]["repairs"])
             except (OSError, UnicodeError, ValueError) as exc:
                 print(f"  {name}: terminal repair audit restore FAILED ({exc})")
                 failures.append((name, 1))
@@ -3854,6 +3926,7 @@ Prerequisites:
                 effort=self._effort,
                 codex_profile=self._codex_profile,
                 prompt_extra=self._read_prompt_extra(ws, name),
+                legacy_output=ws.work_dir(name) / "confirmed-bugs.md" if require_active_report_link else None,
             )
             try:
                 ensure_rr_stable_identities(
@@ -3863,13 +3936,6 @@ Prerequisites:
                 )
                 if require_active_report_link:
                     validate_report_repair_references(cfg)
-                    # The legacy agent writes the report directly, bypassing aggregate().
-                    work = ws.work_dir(name)
-                    report = work / "confirmed-bugs.md"
-                    text = _read_safe_file(work, report)
-                    clear_classification(work)
-                    if (clean := without_severity_fields(text)) != text:
-                        _atomic_write(work, report, clean)
             except (ConfirmationFailed, OSError, UnicodeError, ValueError) as exc:
                 print(f"  {name}: legacy repair identity {stage} FAILED ({exc})")
                 failures.append((name, 1))

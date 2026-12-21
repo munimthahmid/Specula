@@ -35,20 +35,39 @@ The finding goes through two phases in order: investigation (Phase 1) and reprod
 | `FALSE POSITIVE` | not a bug | Not a defect at all — documented / intended (for an update finding, only as the update-findings rule above allows), nothing reads the value, or a fabricated / unreachable trigger. |
 | `NEEDS MORE INFO` | fallback | You genuinely cannot decide even after investigation + reproduction. The last resort — never a shortcut past a row above. |
 
-Each finding's entry in `confirmed-bugs.md` should include:
+### Write a report a maintainer can use
+
+Start a single-finding response with `- **Title**: <what goes wrong and when>`. Use a single plain-text line. In a batch report use this title directly in the Entry heading. Do not repeat the title in the body. Keep the following metadata short. Put search history and extended evidence at the end.
 
 - **Source**: `MC` only if model checking produced an actual counterexample (a violation trace) for this finding; otherwise `Code Review`. A finding whose model-checking run returned *no violation* is **not** MC-sourced even if it was checked under a named `Scenario`/`MC` config — record it as `Code Review` (cite the issue/Scenario), noting the no-violation result.
 - **Novelty**: `NEW`, `PARTIALLY KNOWN`, or `KNOWN` — the determination the Phase 1 prior-report search and novelty check (Steps 2–3) already make; just record the outcome here. A `KNOWN` value MUST carry a citation and fix-status: `KNOWN (cite: <URL or dataset-id>; fix-status: unfixed|fixed)`; `fixed` only when a fix is merged, so an open PR or an issue closed without a fix is `unfixed`. A `PARTIALLY KNOWN` value MUST carry a citation and say which part is already known and which part is new: `PARTIALLY KNOWN (cite: <URL, dataset-id, or file:line>; known: <what is already reported>; new: <what is not>)`.
 - **Status**: REPRODUCED / ENV_LIMITED / MASKED / FALSE POSITIVE / NEEDS MORE INFO / PENDING REPAIR (`DEFERRED` is set by the orchestrator, not you, when the repair loop is exhausted)
 - **Repair request**: RR-NNN if this finding was handed back to Phase 3 (omit otherwise)
 - **Location**: file:line
-- **Description**: what the bug is, in 2-3 sentences
-- **Trigger scenario**: the concrete sequence of events from Phase 1 Step 1
-- **Developer intent investigation**: what Phase 1 Step 2 found (or "no developer commentary found, falling back to engineering principle X")
-- **Reproduction test**: path to `repro/test_bug*` + the escalation level reached
-- **Reproduction result**: PASS (bug triggered, copy-paste output) / FAIL (escalation exhausted, per-level summary)
-- **Recommendation**: suggested fix or mitigation
-- **Persistent record**: for an unresolved real defect, write `issue.json` in your finding work directory using the [Persistent Findings format](references/persistent-findings.md).
+
+Specular keeps the full record for follow-up and publishes only confirmed bugs. Use the internal ID and discovery method only in the required metadata and exact file paths or captured output. Use the observable symptom for the title and for references to related bugs.
+
+For a defect, write these sections in order. Each entry must stand on its own.
+
+1. **Impact**. Lead with the outcome for a real caller, what is affected and whether it recovers. Separate observed harm from conditional consequences. Name the mask or environment limit where applicable.
+2. **Trigger scenario**. Give the shortest faithful sequence, starting with the required configuration, version, topology or fault. Use a numbered list or a timeline table for interacting threads or nodes.
+3. **Root cause**. Connect the relevant code at `file:line` to the observed behavior. Explain why the expected protection fails.
+4. **Reproduction**. Give the test path, exact command, method, any source modification, and the key lines of actual output. Contrast the observed behavior with the expected behavior. Report a control separately when available.
+5. **Suggested fix**. Give the narrow correction or mitigation supported by the evidence. Say whether it was tested.
+6. **Supporting evidence**. This section stays in the internal record. Put all conditions required to understand and reproduce the bug in the sections above. Keep the developer-intent investigation, cited prior-report search and its limits, reachability checklist, escalation levels, attempts, controls and full logs here. Link captured logs by path when available. Preserve any output that is not saved separately. Record the engineering principle used when there is no developer commentary.
+
+For `REPRODUCED` include this two-column table directly under **Reproduction**, with one row per measured batch on the affected code. The exact method names for levels 0 through 3 are `Public API`, `Controlled timing`, `State injection` and `Source timing hook`. Report observed triggers over total trials, including unsuccessful batches. Use `Yes` only when a trigger was observed but no trial count was recorded. Never invent counts or include negative controls in this table.
+
+```markdown
+| Method | Reproduced |
+|---|---|
+| Public API | 0/20 |
+| Controlled timing | 3/5 |
+```
+
+For other dispositions, lead with the decision and the evidence or blocker. Include relevant attempts and repair references. Omit inapplicable sections. Never present an unconfirmed scenario as a reproduction.
+
+For an unresolved real defect, also write `issue.json` in your finding work directory using the [Persistent Findings format](references/persistent-findings.md).
 
 ## Batch Mode Constraints (CRITICAL)
 

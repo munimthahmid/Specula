@@ -114,8 +114,9 @@ class SingleSessionCLI(unittest.TestCase):
         work = run / target / ".specular-output"
         self.assertEqual(self.state(run, target)["stage"], "complete")
         self.assertEqual(self.request(run, target)["status"], "completed")
-        self.assertIn("| CR-1 |", (work / "confirmed-bugs.md").read_text())
-        self.assertTrue((work / "bug-severity.md").is_file())
+        self.assertIn("| CR-1 |", (work / ".confirmed-bugs.md").read_text())
+        self.assertTrue((work / ".bug-severity.md").is_file())
+        self.assertFalse((work / "bug-severity.md").exists())
         self.assertEqual(list((run / ".specular-resume/active").glob("*.json")), [])
 
     # ── default flow ──
@@ -388,7 +389,7 @@ class SingleSessionCLI(unittest.TestCase):
         self.assertEqual(self.worker_starts("CR-1"), 1)
         self.assertIn("WARN  footest: No execution traces were collected", result.stdout)
         summary = (run / "footest/.specular-output/summary.md").read_text()
-        coverage = summary.split("## Run coverage", 1)[1].split("\n## ", 1)[0]
+        coverage = summary.split("## What Specular checked", 1)[1].split("\n## ", 1)[0]
         self.assertIn("- No execution traces were collected, so trace validation did not compare the model", coverage)
         pipeline_summary = (run / "pipeline-summary.md").read_text()
         self.assertIn("- **Phase 2.5 (Harness)**: WARN (run.sh written, no traces collected)", pipeline_summary)
@@ -587,6 +588,29 @@ class SingleSessionCLI(unittest.TestCase):
             self.assertEqual(len(self.main_events(name)), 1)
         self.assertIn("Max parallel: 2", result.stdout)
 
+    def test_skip_classification_cannot_publish_a_previous_failed_draft(self) -> None:
+        adapter = self.adapters / "single_session_adapter.py"
+        adapter.write_text(
+            adapter.read_text().replace('    respond("Fixture classification written.")', "    raise SystemExit(9)")
+        )
+        result = self.run_cli("--agent=fake", "footest")
+        self.assertEqual(result.returncode, 9, result.stdout + result.stderr)
+        run = self.run_dir()
+        work = run / "footest/.specular-output"
+        confirmed = (work / ".confirmed-bugs.md").read_bytes()
+        public = (work / "confirmed-bugs.md").read_bytes()
+        self.assertIn(b"High", (work / ".bug-severity.md").read_bytes())
+        self.assertNotIn(b"High", public)
+        self.assertIn("run incomplete", (work / "summary.md").read_text())
+
+        retry = self.run_cli(
+            "--agent=fake", f"--run-id={run.name}", "--fresh-context", "--skip-classification", "footest"
+        )
+        self.assertEqual(retry.returncode, 0, retry.stdout + retry.stderr)
+        self.assertEqual(len([e for e in self.events() if e["name"] == "classify"]), 1)
+        self.assertEqual((work / ".confirmed-bugs.md").read_bytes(), confirmed)
+        self.assertEqual((work / "confirmed-bugs.md").read_bytes(), public)
+
     def test_skip_confirmation_and_classification_close_the_main_session(self) -> None:
         result = self.run_cli("--agent=fake", "--skip-confirmation", "--skip-classification", "footest")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -648,6 +672,9 @@ class SingleSessionCLI(unittest.TestCase):
         self.assert_complete(resumed, run)
         self.assertEqual([e["session"] for e in self.main_events()], ["main-footest-1", "main-footest-1"])
         self.assertEqual(self.state(run)["analysis"], "existing")
+        summary = (work / "summary.md").read_text()
+        self.assertIn("modeling and validation (single session using existing analysis)", summary)
+        self.assertNotIn("analysis, modeling and validation", summary)
         self.assertEqual([e["kind"] for e in self.events() if e["name"] == "analysis"], ["reused", "stage"])
         self.assertEqual((work / "modeling-brief.md").read_text(), "# Shared brief\n\n## Scenario 1: Candidate one\n")
         self.assertEqual((work / "analysis-report.md").read_text(), "Shared Phase 1 report.\n")

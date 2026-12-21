@@ -24,6 +24,18 @@ _REPORT_STATUSES = (
 )
 
 
+# Classification and repair need every entry, including ones omitted from the
+# public reports. Older runs stored the same records in the visible Markdown.
+CONFIRMATION = ".confirmed-bugs.md"
+CLASSIFICATION = ".bug-severity.md"
+
+
+def record_path(work: Path, filename: str) -> Path:
+    """Choose the canonical input. Leave unsafe paths for the caller to reject."""
+    record = work / filename
+    return record if record.is_symlink() or record.exists() else work / filename.removeprefix(".")
+
+
 class ConfirmationEntry(NamedTuple):
     number: str
     rendered_status: str
@@ -34,25 +46,31 @@ def confirmation_entries(content: str) -> dict[str, ConfirmationEntry] | None:
     # Only the disposition table counts; a table quoted inside Entry evidence does not.
     first_detail = re.search(r"(?m)^##\s+(?:Bug|Entry)\s+\d+\s*:", content)
     lines = content[: first_detail.start() if first_detail else len(content)].splitlines()
-    headers = [
-        index
-        for index, line in enumerate(lines)
-        if line.strip() == "| Entry | Finding | Status | Counts as final bug? |"
-    ]
-    if len(headers) != 1 or headers[0] + 1 >= len(lines):
+    # The legacy single-agent writer also emitted a three-column table.
+    # Both formats carry the same entry number, stable ID and full status.
+    formats = (["Entry", "Finding", "Status", "Counts as final bug?"], ["Bug", "Finding", "Status"])
+    headers = []
+    for index, line in enumerate(lines):
+        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+        if line.lstrip().startswith("|") and cells in formats:
+            headers.append((index, len(cells)))
+    if len(headers) != 1:
         return None
-    separator = [cell.strip() for cell in lines[headers[0] + 1].strip().strip("|").split("|")]
-    if len(separator) != 4 or any(re.fullmatch(r":?-{3,}:?", cell) is None for cell in separator):
+    start, width = headers[0]
+    if start + 1 >= len(lines):
+        return None
+    separator = [cell.strip() for cell in lines[start + 1].strip().strip("|").split("|")]
+    if len(separator) != width or any(re.fullmatch(r":?-{3,}:?", cell) is None for cell in separator):
         return None
     entries: dict[str, ConfirmationEntry] = {}
     numbers: set[str] = set()
-    for line in lines[headers[0] + 2 :]:
+    for line in lines[start + 2 :]:
         if not line.strip():
             break
         if not line.lstrip().startswith("|"):
             return None
         cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
-        if len(cells) != 4 or not re.fullmatch(r"[1-9][0-9]*", cells[0]) or cells[0] in numbers:
+        if len(cells) != width or not re.fullmatch(r"[1-9][0-9]*", cells[0]) or cells[0] in numbers:
             return None
         finding_id = cells[1]
         if _FINDING_ID_RE.fullmatch(finding_id) is None or finding_id in {".", ".."} or finding_id in entries:
@@ -70,6 +88,39 @@ def confirmation_entries(content: str) -> dict[str, ConfirmationEntry] | None:
             return None
         entries[finding_id] = ConfirmationEntry(cells[0], cells[2], status)
     return entries
+
+
+def entry_anchor(number: int, title: str) -> str:
+    """The anchor GitHub and common previews give the report heading ``## Entry N: title``.
+
+    Lowercase the rendered text, drop punctuation other than ``-`` and ``_``, and
+    turn each space into ``-`` (repeated hyphens are kept).
+    """
+    return heading_anchor(f"Entry {number}: {title}")
+
+
+def heading_anchor(heading: str) -> str:
+    text = re.sub(r"\\(.)", r"\1", " ".join(heading.split())).lower()
+    return "".join(ch for ch in text if ch.isalnum() or ch in " -_").replace(" ", "-")
+
+
+def unfenced(text: str, *, keep_offsets: bool = False) -> str:
+    """Hide verbatim output from metadata searches, optionally preserving slice offsets."""
+    fence = re.compile(r"(?ms)^ {0,3}(`{3,}|~{3,})[^\n]*\n.*?(?:^ {0,3}\1[`~]*[ \t]*$|\Z)")
+    if keep_offsets:
+        return fence.sub(lambda match: " " * len(match[0]), text)
+    return fence.sub("", text)
+
+
+def entry_links(confirmed: str) -> dict[str, str]:
+    """Map each exact generated Markdown link to the corresponding stable ID."""
+    entries = confirmation_entries(confirmed) or {}
+    headings = dict(re.findall(r"(?m)^## Entry (\d+):[ \t]*(.*)$", unfenced(confirmed)))
+    return {
+        f"[{fid}](confirmed-bugs.md#{entry_anchor(int(row.number), headings[row.number])})": fid
+        for fid, row in entries.items()
+        if row.number in headings
+    }
 
 
 def severity_report_issue(report: str, confirmed: str) -> str | None:
@@ -93,7 +144,9 @@ def severity_report_issue(report: str, confirmed: str) -> str | None:
 
     counts: Counter[str] = Counter()
     seen: set[str] = set()
-    for number, fid, rendered, rating, reason in cells[2:]:
+    links = entry_links(confirmed)
+    for number, cell, rendered, rating, reason in cells[2:]:
+        fid = links.get(cell, cell)
         entry = expected.get(fid)
         if entry is None or fid in seen:
             return f"unknown or duplicate finding {fid!r}"
@@ -156,5 +209,5 @@ def clear_classification(work: Path) -> None:
     """Invalidate both results derived from a previous confirmation."""
     if work.is_symlink():
         raise OSError(f"refusing to clear classification through a symlink: {work}")
-    for filename in ("bug-severity.md", ".summary-findings.md"):
+    for filename in (CLASSIFICATION, "bug-severity.md", ".summary-findings.md"):
         (work / filename).unlink(missing_ok=True)

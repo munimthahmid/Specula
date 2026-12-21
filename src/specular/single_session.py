@@ -64,6 +64,7 @@ if __package__ in (None, ""):
 from specular import output_contract, resumelib, stop_gate
 from specular.context_control import CONFIRMATION_REQUEST, CONFIRMATION_YIELD_RC, REPAIR_SNAPSHOT, write_json
 from specular.delegation import delegation_pointer, delegation_section
+from specular.finding_reports import CONFIRMATION, record_path
 from specular.notes import NOTES_ENV, notes_section
 from specular.phaselib import (
     AgentFiles,
@@ -368,7 +369,7 @@ def _repair_context(name: str, work: Path, repair_round: int, requests: list[str
 
 {opening}
 
-Read `{work}/confirmed-bugs.md` and the OPEN repair requests in `{spec}/repair-requests/` ({listed}). Process ONLY status OPEN. Use each request's cited evidence and cross-check the relevant implementation, tests, documentation, and declared failure model to revise the spec, fault model, or invariant so it faithfully expresses what the system permits and guarantees; do not optimize merely for making the artifact disappear.
+Read `{record_path(work, CONFIRMATION)}` and the OPEN repair requests in `{spec}/repair-requests/` ({listed}). Process ONLY status OPEN. Use each request's cited evidence and cross-check the relevant implementation, tests, documentation, and declared failure model to revise the spec, fault model, or invariant so it faithfully expresses what the system permits and guarantees; do not optimize merely for making the artifact disappear.
 
 Methodology — use these installed skills and follow them exactly:
 - {prompt_skill_ids("bug-confirmation")} — apply its repair-request format, request state machine, and per-request repair procedure (how to repair each target, the full-trace soundness gate, and the OPEN → IN_REPAIR → CONSUMED transitions you own).

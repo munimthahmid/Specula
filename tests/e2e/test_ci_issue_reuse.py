@@ -76,7 +76,8 @@ class IssueReuseCLI(unittest.TestCase):
         report = (current / "ci-report.md").read_text()
         self.assertIn("historical conclusion reused", report)
         summary = (fixture.latest() / "footest/.specular-output/summary.md").read_text()
-        self.assertIn("MC-1", summary)
+        self.assertIn("[Bug 1](confirmed-bugs.md#bug-1-", summary)
+        self.assertIn("Previously reproduced", summary)
         self.assertNotIn("findings summary is unavailable", summary)
         self.assertEqual(CIStore(fixture.ci).current()["verdict"], "FAIL")
         entry = json.loads((current / "ci-verdict.json").read_text())["findings"][0]

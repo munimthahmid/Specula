@@ -295,7 +295,7 @@ class SingleSessionFaults(unittest.TestCase):
         return self.target() / "confirmation" / finding / "verdict.json"
 
     def report_rows(self, finding: str) -> int:
-        return (self.target() / "confirmed-bugs.md").read_text().count(f"| {finding} |")
+        return (self.target() / ".confirmed-bugs.md").read_text().count(f"| {finding} |")
 
     def assert_complete(self, result: subprocess.CompletedProcess[str], findings: tuple[str, ...] = ("CR-1",)) -> None:
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -303,7 +303,8 @@ class SingleSessionFaults(unittest.TestCase):
         self.assertEqual(self.request()["status"], "completed")
         for finding in findings:
             self.assertEqual(self.report_rows(finding), 1, finding)
-        self.assertTrue((self.target() / "bug-severity.md").is_file())
+        self.assertTrue((self.target() / ".bug-severity.md").is_file())
+        self.assertFalse((self.target() / "bug-severity.md").exists())
         self.assertTrue((self.run_dir() / "pipeline-summary.md").is_file())
         self.assertEqual(self.active(), [])
         self.assertTrue(self.lock_is_free())

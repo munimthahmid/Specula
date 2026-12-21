@@ -362,7 +362,7 @@ elif phase == "bug_classification":
         resume.write_text(json.dumps({"adapter": adapter, "session_id": f"classify-{target}"}))
     event("start", "classify", target=target)
     block("classify")
-    entries = confirmation_entries((work / "confirmed-bugs.md").read_text())
+    entries = confirmation_entries((work / ".confirmed-bugs.md").read_text())
     assert entries is not None
     statuses = {fid: row.status for fid, row in entries.items() if row.status in IMPACT_STATUSES}
     reproduced = sum(status == "REPRODUCED" for status in statuses.values())
@@ -370,7 +370,7 @@ elif phase == "bug_classification":
         f"| {row.number} | {fid} | {row.rendered_status} | {'High' if fid in statuses else '—'} | Fixture only. |\n"
         for fid, row in entries.items()
     )
-    (work / "bug-severity.md").write_text(
+    (work / ".bug-severity.md").write_text(
         "# Severity Classification\n\n## Summary\n\n"
         f"- Total entries: {len(entries)}\n- Reproduced bugs: {reproduced}\n"
         f"- Severity-bearing findings: {len(statuses) - reproduced}\n"

@@ -24,7 +24,17 @@ from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
-from specular.finding_reports import IMPACT_STATUSES, confirmation_entries, contains_rating
+from specular import output_contract, summary_view
+from specular.finding_reports import (
+    CLASSIFICATION,
+    CONFIRMATION,
+    IMPACT_STATUSES,
+    clear_classification,
+    confirmation_entries,
+    contains_rating,
+    record_path,
+    severity_report_issue,
+)
 
 STATE_FILENAME = ".resource-summary-state.json"
 SUMMARY_FILENAME = "summary.md"
@@ -77,6 +87,27 @@ PHASE_BY_KEY[MAIN_PHASE.key] = MAIN_PHASE
 
 _TURN_USAGE_RE = re.compile(r"^turn[0-9]{2}_(?:A|B|A-repair|A-issue|A-verdict|B-verdict)\.usage\.json$")
 CLASSIFICATION_SKIPPED_LIMIT = "Final findings reporting was skipped."
+# Run-coverage lines for skipped stages, keyed by pipeline stage: the text and
+# the resource phases whose recorded work shows the stage ran anyway.
+SKIPPED_STAGE_LIMITS: dict[str, tuple[str, tuple[str, ...]]] = {
+    "analysis": ("Source analysis was skipped.", ("phase1", "main")),
+    "specgen": ("Formal model generation was skipped.", ("phase2", "main")),
+    "harness": ("Execution trace collection was skipped.", ("phase2_5", "main")),
+    "validation": ("Trace validation and model checking were skipped.", ("phase3", "main")),
+    "confirmation": ("Candidate confirmation was skipped.", ("phase4a",)),
+    "classification": (CLASSIFICATION_SKIPPED_LIMIT, ("phase4b",)),
+    "repair": ("Automated repair follow-up was skipped.", ()),
+}
+STAGE_NAMES = {
+    "incremental": "incremental model update",
+    "main": "analysis, modeling and validation (single session)",
+    "phase1": "code analysis",
+    "phase2": "model generation",
+    "phase2_5": "harness generation",
+    "phase3": "trace validation and model checking",
+    "phase4a": "bug confirmation",
+    "phase4b": "classification",
+}
 
 
 @dataclass
@@ -928,6 +959,57 @@ def invalidate_summary(work_dir: Path, output_root: Path) -> None:
     raise OSError(f"resource summary remained after invalidation: {path}")
 
 
+def write_unrated_report(work: Path, name: str, record: str) -> None:
+    """Refresh only the public page, keeping partial classifier outputs resumable."""
+    view = summary_view.from_records(work, lambda path: _read_safe_file(work, path), record)
+    if view is None:
+        raise ValueError("invalid confirmation record")
+    _atomic_write(work, work / "confirmed-bugs.md", summary_view.render_confirmation(name, record, view))
+
+
+def publish_confirmation(work: Path, name: str, record: str, *, previous_public: str | None = None) -> None:
+    """Preserve ratings only for the same confirmation, including on standalone reruns."""
+    if confirmation_entries(record) is None:
+        raise ValueError("invalid confirmation record")
+    path = work / CONFIRMATION
+    if not _safe_regular_file(work, path) or _read_safe_file(work, path) != record:
+        invalidate_summary(work, work)
+        clear_classification(work)
+        _atomic_write(work, path, record)
+    elif _safe_regular_file(work, work / CLASSIFICATION):
+        # A failed run can still write a complete draft and an incomplete summary.
+        # Keep ratings only when they were already published for this confirmation.
+        with suppress(OSError, UnicodeError):
+            ratings = _read_safe_file(work, work / CLASSIFICATION)
+            if severity_report_issue(ratings, record) is None:
+                fragment = _read_valid_fragment(work, record)
+                public = work / "confirmed-bugs.md"
+                published = previous_public if previous_public is not None else _read_safe_file(work, public)
+                if published == _classified_report(work, name, record, ratings, fragment):
+                    _atomic_write(work, public, published)
+                    return
+        invalidate_summary(work, work)
+    write_unrated_report(work, name, record)
+
+
+def _classified_report(work: Path, name: str, confirmed: str, ratings: str, fragment: str | None) -> str:
+    view = summary_view.from_records(work, lambda path: _read_safe_file(work, path), confirmed, ratings, fragment)
+    if view is None:
+        raise ValueError("invalid confirmation record")
+    return summary_view.render_confirmation(name, confirmed, view)
+
+
+def publish_classified_report(work: Path, name: str, confirmed: str, ratings: str, fragment: str | None) -> None:
+    """Add validated ratings to the public report, preserving both inputs for resume."""
+    public = _classified_report(work, name, confirmed, ratings, fragment)
+    # A legacy run may have the only copy of the full record at the public path.
+    if record_path(work, CONFIRMATION).name != CONFIRMATION:
+        _atomic_write(work, work / CONFIRMATION, confirmed)
+    _atomic_write(work, work / CLASSIFICATION, ratings)
+    _atomic_write(work, work / "confirmed-bugs.md", public)
+    (work / "bug-severity.md").unlink(missing_ok=True)
+
+
 def publish_findings_summary(target_name: str, work_dir: Path, output_root: Path) -> None:
     """Rebuild one summary after standalone final reporting succeeds."""
     root = Path(os.path.abspath(output_root))
@@ -961,19 +1043,28 @@ def render_summary(
 ) -> str:
     """Render the target's human-facing entry point without inferring findings."""
     details = state.run_details
-    limits = state.validation_limits
+    reused_analysis = False
+    if work_dir is not None and _phase_recorded(state.phases.get("main")):
+        with suppress(OSError, UnicodeError, ValueError):
+            session = json.loads(_read_safe_file(work_dir, work_dir / output_contract.MAIN_STATE_FILE))
+            reused_analysis = isinstance(session, dict) and session.get("analysis") == "existing"
+    limits = _coverage_limits(state, reused_analysis)
     findings = _findings_summary(state, work_dir, state.findings_summary_enabled)
+    view = None
+    if findings is not None and work_dir is not None:
+        root = work_dir
+        view = summary_view.load(root, lambda path: _read_safe_file(root, path), findings)
+    target = _markdown_text(state.target)
 
-    lines = [
-        "# Specular Summary",
-        "",
-        "## Result",
-        "",
-        f"- Run status: **{'Complete' if state.run_complete else 'Incomplete'}**",
-        "",
-    ]
-    if findings is None:
-        lines += [
+    if view is not None:
+        lines = [f"# {target} — {summary_view.headline(view)}", "", *summary_view.render(view)]
+    elif findings is not None:
+        lines = [f"# {target} — results", "", findings.rstrip(), ""]
+    else:
+        title = "results unavailable" if state.run_complete else "run incomplete"
+        lines = [
+            f"# {target} — {title}",
+            "",
             "## Findings",
             "",
             "The findings summary is unavailable because final reporting did not complete.",
@@ -981,17 +1072,25 @@ def render_summary(
             "## Validation limits",
             "",
             "- The final findings summary is unavailable.",
+            "",
         ]
-    else:
-        lines.append(findings)
-    if limits:
-        lines += ["", "## Run coverage", "", *[f"- {_markdown_text(limit)}" for limit in limits]]
+
+    checked = [f"- Stages that ran: {', '.join(stages)}." for stages in [_stages_run(state, reused_analysis)] if stages]
+    checked += [f"- {_markdown_text(limit)}" for limit in limits]
+    if checked:
+        lines += ["## What Specular checked", "", *checked, ""]
+
+    lines += ["## Reports", "", *_report_links(work_dir, complete=state.run_complete)]
+    if work_dir is not None and _safe_regular_file(work_dir, work_dir / "index.md"):
+        lines.append("- [All outputs](index.md)")
 
     agent = _markdown_optional(details.agent)
     model = _markdown_optional(details.model)
     lines += [
         "",
         "## Run details",
+        "",
+        f"- Run status: **{'Complete' if state.run_complete else 'Incomplete'}**",
         "",
         "| Item | Value |",
         "|---|---|",
@@ -1000,12 +1099,6 @@ def render_summary(
         f"| Current attempt source commit | {_markdown_optional(details.attempt_source_commit)} |",
         f"| Agent / model | {agent} / {model} |",
         f"| Reasoning effort | {_markdown_optional(details.reasoning_effort)} |",
-        "",
-        "## Detailed reports",
-        "",
-        *_report_links(
-            work_dir, complete=state.run_complete, classification_skipped=CLASSIFICATION_SKIPPED_LIMIT in limits
-        ),
         "",
         "## Resource usage",
         "",
@@ -1053,6 +1146,32 @@ def render_summary(
         )
     lines.append("")
     return "\n".join(lines)
+
+
+def _stages_run(state: TargetState, reused_analysis: bool) -> list[str]:
+    """Plain names of the stages that recorded work for this target."""
+    return [
+        "modeling and validation (single session using existing analysis)"
+        if key == "main" and reused_analysis
+        else label
+        for key, label in STAGE_NAMES.items()
+        if _phase_recorded(state.phases.get(key))
+    ]
+
+
+def _coverage_limits(state: TargetState, reused_analysis: bool) -> tuple[str, ...]:
+    """Drop "<stage> was skipped" lines for stages that ran in an earlier invocation.
+
+    The skip lines describe the last command's options. A run continued from a
+    later stage skips the earlier ones in that command, although they ran and
+    recorded their work before."""
+    ran = {key for key in state.phases if _phase_recorded(state.phases.get(key))}
+    hidden = {text for text, phases in SKIPPED_STAGE_LIMITS.values() if ran & set(phases)}
+    if reused_analysis and "phase1" not in ran:
+        hidden.discard(SKIPPED_STAGE_LIMITS["analysis"][0])
+    if not state.findings_summary_enabled:
+        hidden.discard(CLASSIFICATION_SKIPPED_LIMIT)
+    return tuple(limit for limit in state.validation_limits if limit not in hidden)
 
 
 @dataclass(frozen=True)
@@ -1204,8 +1323,15 @@ def _findings_summary(state: TargetState, work_dir: Path | None, enabled: bool) 
     if not state.run_complete or not enabled or work_dir is None:
         return None
     try:
+        confirmed = _read_safe_file(work_dir, record_path(work_dir, CONFIRMATION))
+    except (OSError, UnicodeError):
+        return None
+    return _read_valid_fragment(work_dir, confirmed)
+
+
+def _read_valid_fragment(work_dir: Path, confirmed: str) -> str | None:
+    try:
         content = _read_safe_file(work_dir, work_dir / FINDINGS_SUMMARY_FILENAME)
-        confirmed = _read_safe_file(work_dir, work_dir / "confirmed-bugs.md")
     except (OSError, UnicodeError):
         return None
     return content if content.strip() and findings_fragment_issue(content, confirmed) is None else None
@@ -1286,11 +1412,7 @@ def _fragment_finding_statuses(content: str, start: int, end: int) -> dict[str, 
     return statuses if status_fields == len(statuses) else None
 
 
-def _report_links(work_dir: Path | None, *, complete: bool, classification_skipped: bool) -> list[str]:
-    reports = (
-        ("Confirmation report", "confirmed-bugs.md"),
-        ("Severity report", "bug-severity.md"),
-    )
+def _report_links(work_dir: Path | None, *, complete: bool) -> list[str]:
     lines: list[str] = []
     if work_dir is not None and _safe_regular_file(work_dir, work_dir / "ci-verdict.json"):
         from specular import ci_verdict
@@ -1302,13 +1424,10 @@ def _report_links(work_dir: Path | None, *, complete: bool, classification_skipp
         lines.append(f"- CI verdict: **{verdict}** ([finding dispositions](ci-verdict.json))")
     if work_dir is not None and _safe_regular_file(work_dir, work_dir / "ci-report.md"):
         lines.append("- [Incremental CI report](ci-report.md)")
-    for label, filename in reports:
-        if work_dir is not None and _safe_regular_file(work_dir, work_dir / filename):
-            if classification_skipped and filename == "bug-severity.md":
-                label = "Previous severity report"
-            lines.append(f"- [{label}]({filename})")
-        else:
-            lines.append(f"- {label}: -")
+    if work_dir is not None and _safe_regular_file(work_dir, work_dir / "confirmed-bugs.md"):
+        lines.append("- [Confirmation report](confirmed-bugs.md)")
+    else:
+        lines.append("- Confirmation report: -")
     return lines
 
 

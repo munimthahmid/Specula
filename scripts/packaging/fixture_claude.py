@@ -41,7 +41,7 @@ elif phase == "spec_validation":
 elif phase == "bug_confirmation_turn":
     (spec / "candidates.json").write_text('{"generated_by":"consolidate","findings":[]}')
 elif phase == "bug_classification":
-    (work / "bug-severity.md").write_text(
+    (work / ".bug-severity.md").write_text(
         """# Severity Classification — target
 
 ## Summary

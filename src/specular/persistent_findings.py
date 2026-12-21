@@ -24,6 +24,7 @@ from typing import Any
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from specular.finding_reports import CONFIRMATION, record_path
 from specular.snapshotlib import clean_git_environment
 
 DIRECTORY = "spec/persistent-findings"
@@ -561,12 +562,13 @@ def receipts(work: Path) -> list[dict[str, Any]]:
 def confirmation_findings(work: Path, run_id: str) -> list[dict[str, Any]]:
     from specular.resource_summary import _confirmation_finding_statuses
 
-    statuses = _confirmation_finding_statuses(_bytes(work, "confirmed-bugs.md").decode(), impact_only=False)
+    record = record_path(work, CONFIRMATION).name
+    statuses = _confirmation_finding_statuses(_bytes(work, record).decode(), impact_only=False)
     if statuses is None:
         raise FindingsError("cannot read final confirmation dispositions")
     result = []
     for fid, status in statuses.items():
-        evidence = "confirmed-bugs.md"
+        evidence = record
         discovery = "unknown"
         worker = f"confirmation/{_id(fid)}/verdict.json"
         if status in LIVE and _regular_file(work, worker):

@@ -31,7 +31,7 @@ from typing import Any
 from unittest import mock
 
 from specular import confirmlib as C
-from specular import notes, persistent_findings, resumelib, rules, tlc_tasks
+from specular import notes, persistent_findings, resumelib, rules, summary_view, tlc_tasks
 from specular import phaselib as PhaseLib
 from specular import pipelinelib as PL
 from specular import prompts as P
@@ -325,7 +325,7 @@ class TestIssueProposal(ConfirmCase):
         self.assertEqual(session, "session-MC-1-turn01_A")
         self.assertEqual(cwd, (self.root / "turn01_A.cwd").read_text())
         self.assertIn("判定：已复现", (self.fdir / "turn01_A.log").read_text())
-        self.assertIn(EVIDENCE, (self.work / "confirmed-bugs.md").read_text())
+        self.assertIn(EVIDENCE, (self.work / ".confirmed-bugs.md").read_text())
         self.assert_judged_evidence()
 
     def test_invalid_verdict_correction_stays_incomplete(self) -> None:
@@ -333,7 +333,7 @@ class TestIssueProposal(ConfirmCase):
             self.assertEqual(C.run_parallel_confirmation(self.issue_cfg()), 1)
         self.assertEqual(self.calls(), ["turn01_A", "turn01_A-verdict"])
         self.assertFalse((self.fdir / "verdict.json").exists())
-        self.assertIn("| 1 | MC-1 | INCOMPLETE |", (self.work / "confirmed-bugs.md").read_text())
+        self.assertIn("| 1 | MC-1 | INCOMPLETE |", (self.work / ".confirmed-bugs.md").read_text())
 
     def test_corrected_verdict_still_requires_the_original_reproduction(self) -> None:
         with self.env(turn01_A_VERDICT="translated", SKIP_REPRO="1"):
@@ -387,7 +387,7 @@ class TestIssueProposal(ConfirmCase):
         self.assert_judged_evidence()
         self.assertFalse((self.fdir / "issue.invalid.json").exists())
         self.assertFalse((self.fdir / "error.txt").exists())
-        report = (self.work / "confirmed-bugs.md").read_text()
+        report = (self.work / ".confirmed-bugs.md").read_text()
         self.assertIn("| 1 | MC-1 | REPRODUCED | yes |", report)
         self.assertNotIn("**Persistence**", report)
         with self.env():
@@ -407,7 +407,7 @@ class TestIssueProposal(ConfirmCase):
         self.assertRegex(errors, r"=== Warning at \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC ===")
         self.assertIn("issue title must be at most 160 characters", errors)
         self.assertIn("VERDICT REPRODUCED is kept", errors)
-        report = (self.work / "confirmed-bugs.md").read_text()
+        report = (self.work / ".confirmed-bugs.md").read_text()
         self.assertIn("| 1 | MC-1 | REPRODUCED | yes |", report)
         self.assertIn("**Persistence**: Not automatically reusable", report)
         saved = json.loads((self.fdir / "verdict.json").read_text())
@@ -418,7 +418,7 @@ class TestIssueProposal(ConfirmCase):
             self.assertEqual(C.run_parallel_confirmation(self.issue_cfg()), 0)
         self.assertEqual(self.calls(), ["turn01_A", "turn01_A-issue"])
         self.assertEqual((self.fdir / "error.txt").read_text(), errors)
-        self.assertIn("**Persistence**", (self.work / "confirmed-bugs.md").read_text())
+        self.assertIn("**Persistence**", (self.work / ".confirmed-bugs.md").read_text())
         record = self.finalize()
         self.assertFalse(record["reusable"])
         self.assertEqual(record["status"], "REPRODUCED")
@@ -429,7 +429,7 @@ class TestIssueProposal(ConfirmCase):
         self.assertEqual(self.calls(), ["turn01_A"])
         self.assertFalse((self.fdir / "issue.invalid.json").exists())
         self.assertFalse((self.fdir / "error.txt").exists())
-        self.assertNotIn("**Persistence**", (self.work / "confirmed-bugs.md").read_text())
+        self.assertNotIn("**Persistence**", (self.work / ".confirmed-bugs.md").read_text())
         record = self.finalize()
         self.assertFalse(record["reusable"])
         self.assertIn("lacks a dependency record", record["cause"])
@@ -461,14 +461,14 @@ class TestIssueProposal(ConfirmCase):
             self.assertEqual(C.run_parallel_confirmation(self.issue_cfg()), 0)
         self.assertTrue((self.fdir / "issue.invalid.json").is_file())
         self.assertIn("**Persistence**", json.loads((self.fdir / "verdict.json").read_text())["body"])
-        self.assertIn("**Persistence**", (self.work / "confirmed-bugs.md").read_text())
+        self.assertIn("**Persistence**", (self.work / ".confirmed-bugs.md").read_text())
         self.assertFalse(self.finalize()["reusable"])
 
     def test_rate_limited_correction_resumes_the_same_correction_turn(self) -> None:
         cfg = self.issue_cfg()
         with self.env(ISSUE_FIX="fail-once"):
             self.assertEqual(C.run_parallel_confirmation(cfg, retain_rate_limited_state=True), 75)
-            self.assertNotIn("| MC-1 | REPRODUCED", (self.work / "confirmed-bugs.md").read_text())
+            self.assertNotIn("| MC-1 | REPRODUCED", (self.work / ".confirmed-bugs.md").read_text())
             repro = self.work / "repro" / "test_bugMC-1_case.sh"
             self.assertEqual(sorted(path.name for path in repro.parent.iterdir()), [repro.name])
             self.assertIn("fixture reproduction", repro.read_text())
@@ -581,7 +581,7 @@ class TestIssueProposal(ConfirmCase):
         with self.env(ISSUE_SNAPSHOT="delete"):
             self.assertEqual(C.run_parallel_confirmation(self.issue_cfg()), 1)
         self.assertFalse((self.fdir / "verdict.json").exists())
-        report = (self.work / "confirmed-bugs.md").read_text()
+        report = (self.work / ".confirmed-bugs.md").read_text()
         self.assertIn("| 1 | MC-1 | INCOMPLETE |", report)
         self.assertIn("changed after the verdict", report)
         self.assertIn("rerun with --fresh-context", (self.fdir / "error.txt").read_text())
@@ -728,7 +728,7 @@ class TestHistoricalConfirmationFiles(ConfirmCase):
         self.assertTrue(labelled.endswith(original))
         self.assertIn(b"[confirmed-bugs.md](../../confirmed-bugs.md)", labelled)
         cache = (self.fdir / "verdict.json").read_bytes()
-        report = (self.work_dir / "confirmed-bugs.md").read_bytes()
+        report = (self.work_dir / ".confirmed-bugs.md").read_bytes()
         self.assertIn(b"| 1 | MC-1 | REPRODUCED |", report)
 
         verdict.write_bytes(original)
@@ -737,7 +737,7 @@ class TestHistoricalConfirmationFiles(ConfirmCase):
                 self.assertEqual(C.run_parallel_confirmation(self.cfg(self.ws, "T")), 0)
                 self.assertEqual(verdict.read_bytes(), labelled)
                 self.assertEqual((self.fdir / "verdict.json").read_bytes(), cache)
-                self.assertEqual((self.work_dir / "confirmed-bugs.md").read_bytes(), report)
+                self.assertEqual((self.work_dir / ".confirmed-bugs.md").read_bytes(), report)
 
     def test_missing_verdict_markdown_is_not_created(self) -> None:
         with mock.patch.object(C, "run_agent_blocking", _fake_turn(_response("FALSE POSITIVE"))):
@@ -799,7 +799,7 @@ class TestHistoricalConfirmationFiles(ConfirmCase):
         self.assertEqual((self.fdir / "verdict.json").read_bytes(), cache)
         self.assertTrue(verdict.read_bytes().startswith(b"> Historical record."))
         self.assertTrue(verdict.read_bytes().endswith(original))
-        self.assertIn("| 1 | MC-1 | INCOMPLETE |", (self.work_dir / "confirmed-bugs.md").read_text())
+        self.assertIn("| 1 | MC-1 | INCOMPLETE |", (self.work_dir / ".confirmed-bugs.md").read_text())
 
 
 class TestConfirmConfigCompatibility(ConfirmCase):
@@ -1266,7 +1266,7 @@ class TestDriver(ConfirmCase):
 
         self.assertEqual(rc, 75)
         self.assertEqual(calls, ["MC-1"])
-        report = (ws.work_dir("T") / "confirmed-bugs.md").read_text()
+        report = (ws.work_dir("T") / ".confirmed-bugs.md").read_text()
         self.assertIn("| 2 | MC-2 | INCOMPLETE |", report)
         self.assertIn("not started because another finding was rate-limited", report)
         self.assertIn("| 3 | MC-3 | NEEDS MORE INFO |", report)
@@ -1318,7 +1318,7 @@ class TestDriver(ConfirmCase):
 
         self.assertEqual(rc, 75)
         self.assertEqual(set(calls), {"MC-1", "MC-2"})
-        report = (ws.work_dir("T") / "confirmed-bugs.md").read_text()
+        report = (ws.work_dir("T") / ".confirmed-bugs.md").read_text()
         self.assertIn("| 2 | MC-2 | NEEDS MORE INFO |", report)
         self.assertIn("| 3 | MC-3 | INCOMPLETE |", report)
         self.assertIn("| 4 | MC-4 | INCOMPLETE |", report)
@@ -1377,7 +1377,7 @@ class TestDriver(ConfirmCase):
         with mock.patch.object(C, "run_agent_blocking", _fake_turn("", rc=75)):
             rc = C.run_parallel_confirmation(self.cfg(ws, "T"))
         self.assertEqual(rc, 75)
-        cb = ws.work_dir("T") / "confirmed-bugs.md"
+        cb = ws.work_dir("T") / ".confirmed-bugs.md"
         self.assertTrue(cb.is_file())  # delivered, not withheld
         self.assertIn("INCOMPLETE", cb.read_text())
         self.assertFalse((ws.work_dir("T") / "confirmation" / "MC-1" / "verdict.json").is_file())  # not cached
@@ -1402,7 +1402,7 @@ class TestDriver(ConfirmCase):
         self.assertEqual(rc, 75)
         text = stale.read_text()
         self.assertNotIn("STALE REPORT", text)  # overwritten, not left stale
-        self.assertIn("INCOMPLETE", text)
+        self.assertIn("INCOMPLETE", stale.with_name(".confirmed-bugs.md").read_text())
 
     def test_rate_limit_retry_preserves_finding_policy_budget(self) -> None:
         ws = self.seed("T", [{"id": "MC-1", "source": "model-checking", "title": "t", "summary": "s"}])
@@ -1547,7 +1547,7 @@ class TestDriver(ConfirmCase):
         self.assertEqual((root / "stdin-2.md").read_text().strip(), PhaseLib._POLICY_SESSION_RESUME_PROMPT)
         for argv in (first_argv, resumed_argv):
             self.assertEqual("--append-system-prompt-file" in argv, bool(rules.rules_block()))
-        report = (ws.work_dir("T") / "confirmed-bugs.md").read_text()
+        report = (ws.work_dir("T") / ".confirmed-bugs.md").read_text()
         self.assertNotIn("INCOMPLETE", report)
         self.assertIn("FALSE POSITIVE", report)
         self.assertEqual(cfg._policy_states, {})
@@ -2307,7 +2307,7 @@ class TestDriver(ConfirmCase):
         # No caller replay is armed, so nothing would retry the rate-limited
         # finding: the permanent failure wins and is not reported as 75.
         self.assertEqual(rc, 1)
-        cb = ws.work_dir("T") / "confirmed-bugs.md"
+        cb = ws.work_dir("T") / ".confirmed-bugs.md"
         self.assertTrue(cb.is_file())
         self.assertIn("2 incomplete", cb.read_text())  # both marked in the disposition summary
 
@@ -2337,7 +2337,7 @@ class TestDriver(ConfirmCase):
 
     def test_armed_replay_retries_rate_limited_findings_beside_a_permanent_failure(self) -> None:
         ws, cfg, plan, calls = self._mixed_batch()
-        report = ws.work_dir("T") / "confirmed-bugs.md"
+        report = ws.work_dir("T") / ".confirmed-bugs.md"
         agent = self._planned_agent(plan, calls)
 
         with mock.patch.object(C, "run_agent_blocking", agent):
@@ -2391,7 +2391,7 @@ class TestDriver(ConfirmCase):
             self.assertEqual(C.run_parallel_confirmation(cfg), 1)
         self.assertEqual(calls, ["MC-1", "MC-2"])
         self.assertEqual(cfg._finding_leases, {})
-        text = (ws.work_dir("T") / "confirmed-bugs.md").read_text()
+        text = (ws.work_dir("T") / ".confirmed-bugs.md").read_text()
         for row in ("| 1 | MC-1 | INCOMPLETE |", "| 2 | MC-2 | INCOMPLETE |", "| 3 | MC-3 | INCOMPLETE |"):
             self.assertIn(row, text)
         self.assertIn("| 4 | MC-4 | NEEDS MORE INFO |", text)
@@ -2453,7 +2453,7 @@ class TestDriver(ConfirmCase):
         self.assertFalse((root / "MC-1-resume-2").exists())
         self.assertEqual((root / "MC-2-prompt-2").read_text(), PhaseLib._SESSION_RESUME_PROMPT)
         self.assertEqual((root / "MC-2-resume-2").read_text(), "session-MC-2")
-        text = (ws.work_dir("T") / "confirmed-bugs.md").read_text()
+        text = (ws.work_dir("T") / ".confirmed-bugs.md").read_text()
         self.assertIn("| 1 | MC-1 | FALSE POSITIVE |", text)
         self.assertIn("| 2 | MC-2 | FALSE POSITIVE |", text)
 
@@ -2505,7 +2505,7 @@ class TestDriver(ConfirmCase):
         # The replay re-attempts MC-1 and keeps MC-2's verdict from the first pass.
         self.assertEqual(calls, ["MC-1", "MC-2", "MC-3", "MC-1", "MC-3", "MC-4"])
         self.assertEqual(code, 1)
-        text = (ws.work_dir("T") / "confirmed-bugs.md").read_text()
+        text = (ws.work_dir("T") / ".confirmed-bugs.md").read_text()
         self.assertIn("| 1 | MC-1 | INCOMPLETE |", text)
         for row in ("| 2 | MC-2 | FALSE POSITIVE |", "| 3 | MC-3 | FALSE POSITIVE |", "| 4 | MC-4 | FALSE POSITIVE |"):
             self.assertIn(row, text)
@@ -2518,7 +2518,7 @@ class TestDriver(ConfirmCase):
         self.assertEqual(waits, 1)
         self.assertEqual(calls, ["MC-1", "MC-2", "MC-1", "MC-2"])
         self.assertEqual(code, 1)
-        text = (ws.work_dir("T") / "confirmed-bugs.md").read_text()
+        text = (ws.work_dir("T") / ".confirmed-bugs.md").read_text()
         for row in ("| 1 | MC-1 | INCOMPLETE |", "| 2 | MC-2 | INCOMPLETE |", "| 3 | MC-3 | INCOMPLETE |"):
             self.assertIn(row, text)
 
@@ -2602,7 +2602,7 @@ class TestDriver(ConfirmCase):
         # MC-1 is restored first, but its failure no longer keeps the other
         # restorations and the unstarted MC-4 from running.
         self.assertEqual((root / "calls").read_text().split(), ["MC-1", "MC-2", "MC-3", "MC-4"])
-        text = (ws.work_dir("T") / "confirmed-bugs.md").read_text()
+        text = (ws.work_dir("T") / ".confirmed-bugs.md").read_text()
         self.assertIn("| 1 | MC-1 | INCOMPLETE |", text)
         for row in ("| 2 | MC-2 | FALSE POSITIVE |", "| 3 | MC-3 | FALSE POSITIVE |", "| 4 | MC-4 | FALSE POSITIVE |"):
             self.assertIn(row, text)
@@ -2630,7 +2630,7 @@ class TestDriver(ConfirmCase):
             {outcome.finding.id: outcome.failure_code for outcome in reported},
             {"MC-1": 1, "MC-2": 75, "MC-3": 75, "MC-4": 75},
         )
-        text = (ws.work_dir("T") / "confirmed-bugs.md").read_text()
+        text = (ws.work_dir("T") / ".confirmed-bugs.md").read_text()
         for fid in ("MC-1", "MC-2", "MC-3", "MC-4"):
             self.assertIn(f"| {fid[-1]} | {fid} | INCOMPLETE |", text)
         self.assertIn("not started while an interrupted conversation was being restored", text)
@@ -2648,7 +2648,7 @@ class TestDriver(ConfirmCase):
             rc = C.run_parallel_confirmation(self.cfg(ws, "T"))
         self.assertEqual(rc, 1)
         self.assertTrue(report.is_file())
-        self.assertIn("INCOMPLETE", report.read_text())
+        self.assertIn("INCOMPLETE", report.with_name(".confirmed-bugs.md").read_text())
 
     def test_pending_repair_without_body_is_incomplete_and_not_allocated(self) -> None:
         data = {"id": "MC-1", "source": "model-checking", "title": "t", "summary": "s"}
@@ -2673,7 +2673,7 @@ class TestDriver(ConfirmCase):
         self.assertFalse((fdir / "repair-request.body.md").exists())
         rr = ws.work_dir("T") / "spec" / "repair-requests" / "RR-001.md"
         self.assertFalse(rr.exists())
-        self.assertIn("INCOMPLETE", (ws.work_dir("T") / "confirmed-bugs.md").read_text())
+        self.assertIn("INCOMPLETE", (ws.work_dir("T") / ".confirmed-bugs.md").read_text())
         self.assertFalse((fdir / "verdict.json").exists())
 
     def test_empty_pending_repair_draft_retries_once_then_is_incomplete(self) -> None:
@@ -2818,7 +2818,7 @@ class TestDriver(ConfirmCase):
             calls,
             ["# Confirm ONE finding: MC-1", "# Best-effort repair-draft correction: MC-1"],
         )
-        report = (ws.work_dir("T") / "confirmed-bugs.md").read_text()
+        report = (ws.work_dir("T") / ".confirmed-bugs.md").read_text()
         self.assertIn("| 1 | MC-1 | INCOMPLETE |", report)
         self.assertIn("| 2 | MC-2 | INCOMPLETE |", report)
         self.assertIn("not started because another finding was rate-limited", report)
@@ -2899,7 +2899,7 @@ class TestDriver(ConfirmCase):
         with mock.patch.object(C, "run_agent_blocking", _boom):
             self.assertEqual(C.run_parallel_confirmation(self.cfg(ws, "T")), 0)
         self.assertEqual([p.name for p in rr_dir.glob("RR-*.md")], ["RR-001.md"])
-        self.assertIn("PENDING REPAIR (RR-001)", (spec.parent / "confirmed-bugs.md").read_text())
+        self.assertIn("PENDING REPAIR (RR-001)", (spec.parent / ".confirmed-bugs.md").read_text())
 
 
 class TestRepairScopedConfirmation(ConfirmCase):
@@ -3019,7 +3019,7 @@ class TestRepairScopedConfirmation(ConfirmCase):
             self.assertEqual(C.run_parallel_confirmation(cfg), 0)
 
         self.assertEqual(calls, ["MC-2"])
-        report = (ws.work_dir(name) / "confirmed-bugs.md").read_text()
+        report = (ws.work_dir(name) / ".confirmed-bugs.md").read_text()
         self.assertIn("| 1 | MC-1 | FALSE POSITIVE |", report)
         self.assertIn("| 2 | MC-9 | NEEDS MORE INFO |", report)
         self.assertIn("| 3 | CR-1 | FALSE POSITIVE |", report)
@@ -3051,7 +3051,7 @@ class TestRepairScopedConfirmation(ConfirmCase):
         ):
             self.assertEqual(C.run_parallel_confirmation(cfg), 0)
 
-        report = (ws.work_dir(name) / "confirmed-bugs.md").read_text()
+        report = (ws.work_dir(name) / ".confirmed-bugs.md").read_text()
         self.assertIn("| 1 | MC-1 | FALSE POSITIVE |", report)
         self.assertIn("False positives: 1", report)
         self.assertNotIn("REPAIRED", report)
@@ -3102,7 +3102,7 @@ class TestRepairScopedConfirmation(ConfirmCase):
 
         with mock.patch.object(C, "run_agent_blocking", first):
             self.assertEqual(C.run_parallel_confirmation(cfg), 75)
-        first_report = (ws.work_dir(name) / "confirmed-bugs.md").read_text()
+        first_report = (ws.work_dir(name) / ".confirmed-bugs.md").read_text()
         self.assertEqual(first_calls, ["MC-2", "MC-3"])
         self.assertIn("OLD CODE REVIEW EVIDENCE", first_report)
         self.assertIn("| 4 | MC-3 | INCOMPLETE |", first_report)
@@ -3116,7 +3116,7 @@ class TestRepairScopedConfirmation(ConfirmCase):
         with mock.patch.object(C, "run_agent_blocking", retry):
             self.assertEqual(C.run_parallel_confirmation(cfg), 0)
         self.assertEqual(retry_calls, ["MC-3"])
-        report = (ws.work_dir(name) / "confirmed-bugs.md").read_text()
+        report = (ws.work_dir(name) / ".confirmed-bugs.md").read_text()
         self.assertIn("OLD CODE REVIEW EVIDENCE", report)
         self.assertIn("COMPLETED CURRENT EVIDENCE", report)
         self.assertIn("RETRIED CURRENT EVIDENCE", report)
@@ -3175,7 +3175,7 @@ class TestRepairScopedConfirmation(ConfirmCase):
             self.assertEqual(C.run_parallel_confirmation(cfg), 0)
 
         self.assertEqual(calls, ["MC-2", "MC-2", "MC-2"])
-        report = (ws.work_dir(name) / "confirmed-bugs.md").read_text()
+        report = (ws.work_dir(name) / ".confirmed-bugs.md").read_text()
         self.assertIn("| 2 | CR-1 | INCOMPLETE |", report)
         self.assertIn("RATE-LIMITED BEFORE A VERDICT", report)
         self.assertIn("| 3 | MC-2 | FALSE POSITIVE |", report)
@@ -3267,7 +3267,7 @@ class TestRepairScopedConfirmation(ConfirmCase):
 
         self.assertEqual(calls, ["MC-6"])
         self.assertEqual({fid: path.read_bytes() for fid, path in verdicts.items()}, before)
-        report = (ws.work_dir(name) / "confirmed-bugs.md").read_text()
+        report = (ws.work_dir(name) / ".confirmed-bugs.md").read_text()
         for fid, status in statuses.items():
             self.assertIn(f"| {fid} | {status} |", report)
             self.assertIn(f"EARLIER {fid} EVIDENCE", report)
@@ -3309,7 +3309,7 @@ class TestRepairScopedConfirmation(ConfirmCase):
         self.assertIn(f"Changed by the repair of another finding**: `{request}`", prompts["MC-3"])
         self.assertIn("fixed the model; original CE is gone", prompts["MC-3"])
         self.assertNotIn("Changed by the repair of another finding", prompts["MC-5"])
-        report = (ws.work_dir(name) / "confirmed-bugs.md").read_text()
+        report = (ws.work_dir(name) / ".confirmed-bugs.md").read_text()
         self.assertIn("| MC-2 | REPRODUCED |", report)
         self.assertIn("| MC-3 | NEEDS MORE INFO |", report)
         self.assertIn("EARLIER MC-3 EVIDENCE", report)
@@ -3398,7 +3398,7 @@ class TestRepairScopedConfirmation(ConfirmCase):
         self.assertFalse(proposal_path.exists())
         self.assertTrue((proposal_path.parent / persistent_findings.SET_ASIDE_PROPOSAL).is_file())
         self.assertIn("**Persistence**", json.loads((proposal_path.parent / "verdict.json").read_text())["body"])
-        report = (work / "confirmed-bugs.md").read_text()
+        report = (work / ".confirmed-bugs.md").read_text()
         self.assertIn("| MC-2 | REPRODUCED |", report)
         self.assertIn("**Persistence**", report)
         persistent_findings.finalize_confirmation(work)
@@ -3464,7 +3464,7 @@ class TestRepairScopedConfirmation(ConfirmCase):
             "no Phase 4 finding agents)",
             out.getvalue(),
         )
-        report = (ws.work_dir(name) / "confirmed-bugs.md").read_text()
+        report = (ws.work_dir(name) / ".confirmed-bugs.md").read_text()
         self.assertIn("| MC-1 | FALSE POSITIVE |", report)
         self.assertIn("| MC-2 | REPRODUCED |", report)
         self.assertIn("| MC-3 | REPRODUCED |", report)
@@ -3542,7 +3542,7 @@ class TestRepairScopedConfirmation(ConfirmCase):
         token_arg = next(arg for arg in phase_args if arg.startswith("--repair-token="))
         self.assertRegex(token_arg, r"^--repair-token=[0-9a-f]{32}$")
         self.assertEqual(review_verdict.read_bytes(), review_bytes)
-        report = ws.work_dir(name) / "confirmed-bugs.md"
+        report = ws.work_dir(name) / ".confirmed-bugs.md"
         report_text = report.read_text()
         self.assertIn("ORIGINAL CANARY EVIDENCE", report_text)
         self.assertIn("full conformance found MC-1", report_text)
@@ -3626,14 +3626,14 @@ class TestRepairScopedConfirmation(ConfirmCase):
         ):
             self.assertEqual(C.run_parallel_confirmation(cfg), 1)
         self.assertFalse((spec / "candidates.json").exists())
-        interrupted_report = (ws.work_dir(name) / "confirmed-bugs.md").read_text()
+        interrupted_report = (ws.work_dir(name) / ".confirmed-bugs.md").read_text()
         self.assertIn("LEGACY PENDING EVIDENCE", interrupted_report)
         self.assertIn("LEGACY CR EVIDENCE", interrupted_report)
 
         with mock.patch.object(C, "run_agent_blocking", _boom):
             self.assertEqual(C.run_parallel_confirmation(cfg), 0)
 
-        report = (ws.work_dir(name) / "confirmed-bugs.md").read_text()
+        report = (ws.work_dir(name) / ".confirmed-bugs.md").read_text()
         self.assertIn("| 1 | MC-1 | FALSE POSITIVE |", report)
         self.assertIn("| 2 | CR-1 | FALSE POSITIVE |", report)
         self.assertIn("LEGACY PENDING EVIDENCE", report)
@@ -3752,6 +3752,45 @@ class TestDebateGate(ConfirmCase):
         self.assertIn("turn04_A-repair.log", debate)
         self.assertEqual(C._read_repair_draft(cfg, finding).target, "SPEC_REPAIR")
 
+    def test_final_defense_replaces_superseded_public_report_and_test(self) -> None:
+        ws = self.seed("T", [])
+        work = ws.work_dir("T")
+        cfg = self.cfg(ws, "T", debate=True, rounds=2)
+        f = self.finding(ws, "T")
+        old, revised = "test_bugMC-1_a_old.sh", "test_bugMC-1_b_current.sh"
+        texts = iter(
+            (
+                "- **Title**: A write is lost\n- **Location**: old.go:1\n## Impact\nObsolete conclusion.\n"
+                f"## Reproduction\nrepro/{old}\nVERDICT: REPRODUCED",
+                _response("MASKED"),
+                "- **Title**: A retry returns stale data\n- **Location**: new.go:8\n## Impact\nStale read.\n"
+                "## Reproduction\n| Method | Reproduced |\n|---|---|\n| Controlled timing | 2/5 |\n\n"
+                f"```sh\n# Run a fresh test\n./repro/{revised}\n```\n## Suggested fix\nCheck the generation.\nVERDICT: REPRODUCED",
+                _response("REPRODUCED", "Challenger agrees with the updated report."),
+            )
+        )
+
+        def agent(*args: object, **kwargs: object) -> tuple[int, str]:
+            (work / "repro" / old).write_text("old")
+            (work / "repro" / revised).write_text("current")
+            return 0, next(texts)
+
+        with mock.patch.object(C, "run_agent_blocking", agent):
+            outcome = C.run_finding(cfg, f)
+        self.assertTrue(outcome.consensus)
+        self.assertEqual(outcome.rounds, 2)
+        C.aggregate(cfg, [outcome])
+        internal = (work / ".confirmed-bugs.md").read_text()
+        self.assertIn("Obsolete conclusion", internal)
+        self.assertIn("Challenger agrees", internal)
+        public = (work / "confirmed-bugs.md").read_text()
+        self.assertIn("## Bug 1: A retry returns stale data", public)
+        self.assertIn("new.go:8", public)
+        self.assertIn(f"[Controlled timing](<repro/{revised}>)", public)
+        self.assertEqual(public.count("### Impact"), 1)
+        for superseded in ("old.go", old, "Obsolete conclusion", "Challenger agrees"):
+            self.assertNotIn(superseded, public)
+
     def test_b_agreement_keeps_corrective_novelty_evidence_for_aggregate(self) -> None:
         ws = self.seed("T", [])
         cfg = self.cfg(ws, "T", debate=True, rounds=5)
@@ -3781,7 +3820,7 @@ class TestDebateGate(ConfirmCase):
         self.assertIn("Challenger verified the prior fix", outcome.body)
         outcome.bug_no = 1
         C.aggregate(cfg, [outcome])
-        report = (ws.work_dir("T") / "confirmed-bugs.md").read_text()
+        report = (ws.work_dir("T") / ".confirmed-bugs.md").read_text()
         self.assertIn(
             "Reproduced bugs: 1 = 0 NEW + 0 PARTIALLY KNOWN + 0 KNOWN-unfixed + 1 KNOWN-fixed + 0 UNKNOWN", report
         )
@@ -3796,7 +3835,7 @@ class TestAggregate(ConfirmCase):
         )
         with mock.patch.object(C, "run_agent_blocking", runner):
             C.run_parallel_confirmation(self.cfg(ws, name))
-        return (ws.work_dir(name) / "confirmed-bugs.md").read_text()
+        return (ws.work_dir(name) / ".confirmed-bugs.md").read_text()
 
     def test_ratings_from_candidates_and_repair_rounds_do_not_reach_final_report(self) -> None:
         ws = self.seed("T", [])
@@ -3808,7 +3847,7 @@ class TestAggregate(ConfirmCase):
         body = "- **Severity**: High\n\n## Repair round 1 evidence\n- **Severity**: Critical\nA late write persists."
         outcome = C.Outcome(finding, "REPRODUCED", True, 0, body, bug_no=1)
         C.aggregate(cfg, [outcome])
-        report = (work / "confirmed-bugs.md").read_text()
+        report = (work / ".confirmed-bugs.md").read_text()
         self.assertNotIn("Severity", report)
         self.assertIn("A late write persists.", report)
         self.assertEqual(outcome.body, body)
@@ -3818,6 +3857,77 @@ class TestAggregate(ConfirmCase):
         C.aggregate(cfg, [outcome])
         self.assertFalse((work / "bug-severity.md").exists())
         self.assertFalse((work / ".summary-findings.md").exists())
+
+    def test_repair_uses_the_current_worker_local_test_over_an_older_record(self) -> None:
+        ws = self.seed("T", [])
+        work = ws.work_dir("T")
+        cfg = self.cfg(ws, "T")
+        f = self.finding(ws, "T")
+        (work / "repro").mkdir()
+        (work / "repro/test_bugMC-1_old.sh").write_text("old")
+        (f.fdir / "repro").mkdir(parents=True)
+        (f.fdir / "repro/test_bugMC-1_current.sh").write_text("current")
+        (f.fdir / "issue.json").write_text('{"id":"MC-1","evidence":["repro/test_bugMC-1_old.sh"]}')
+        before = C.Outcome(f, "MASKED", True, 0, "## Reproduction\nrepro/test_bugMC-1_old.sh")
+        body = C._merge_repair_evidence(before, "repair", "## Reproduction\nrepro/test_bugMC-1_current.sh", 1)
+        C._validate_final_artifacts(cfg, f, "REPRODUCED")
+        C.aggregate(cfg, [C.Outcome(f, "REPRODUCED", True, 0, body)])
+        report = (work / "confirmed-bugs.md").read_text()
+        self.assertNotIn("old.sh", report)
+        self.assertIn("[Reproduced](<confirmation/MC-1/repro/test_bugMC-1_current.sh>)", report)
+        view = summary_view.load(work, Path.read_text, None)
+        assert view
+        self.assertEqual(view.bugs[0].tests, ("confirmation/MC-1/repro/test_bugMC-1_current.sh",))
+
+    def test_maintainer_report_after_repair_keeps_current_evidence_and_titles(self) -> None:
+        ws = self.seed("T", [])
+        cfg = self.cfg(ws, "T")
+        work = ws.work_dir("T")
+        finding = C.Finding({"id": "CR-4", "title": "candidate title"}, work / "confirmation/CR-4")
+        (work / "repro").mkdir(exist_ok=True)
+        (work / "repro/test_bugCR-4_case.sh").write_text("run")
+        earlier = "- **Novelty**: NEW\n\n## Reproduction\n\n| Method | Reproduced |\n|---|---|\n| Public API | 1/1 |"
+        current = """- **Title**: A delayed reply can roll back a write
+- **Source**: Code Review
+- **Novelty**: PARTIALLY KNOWN (cite: case-1; known: site; new: trigger)
+
+## Impact
+The caller sees stale data.
+
+## Trigger scenario
+Delay the reply.
+
+## Root cause
+A late reply overwrites the result.
+
+## Reproduction
+| Method | Reproduced |
+|---|---|
+| Controlled timing | 3/5 |
+
+## Suggested fix
+Check the generation.
+
+## Supporting evidence
+```
+- **Novelty**: NEW
+| Method | Reproduced |
+|---|---|
+| Public API | 5/5 |
+```"""
+        body = C._merge_repair_evidence(C.Outcome(finding, "REPRODUCED", True, 0, earlier), "Repair", current, 1)
+        C.aggregate(cfg, [C.Outcome(finding, "REPRODUCED", True, 0, body, bug_no=1)])
+        report = (work / ".confirmed-bugs.md").read_text()
+        self.assertIn("## Entry 1: A delayed reply can roll back a write", report)
+        self.assertNotIn("- **Title**:", report)
+        self.assertIn("0 NEW + 1 PARTIALLY KNOWN", report)
+        self.assertIn("| Public API | 5/5 |", report)
+        self.assertLess(report.index("### Suggested fix"), report.index("- **Files**:"))
+        view = summary_view.load(work, Path.read_text, None)
+        assert view
+        self.assertEqual(view.findings[0].reproduction, "Controlled timing")
+        self.assertEqual(view.findings[0].tests, ("repro/test_bugCR-4_case.sh",))
+        self.assertIn("## Partially known bugs", summary_view.render(view))
 
     def test_heading_is_entry_n_not_finding_id(self) -> None:
         cb = self._confirmed_bugs("- **Novelty**: NEW\nVERDICT: REPRODUCED")
@@ -3859,13 +3969,14 @@ class TestAggregate(ConfirmCase):
         cb = self._confirmed_bugs("VERDICT: MASKED")
         self.assertIn("Reproduced bugs: 0 = 0 NEW + 0 PARTIALLY KNOWN + 0 KNOWN-unfixed", cb)  # masked is NOT a bug
         self.assertIn("Masked live findings: 1", cb)  # it is a finding
-        self.assertIn("Env-limited findings: 0", cb)
+        self.assertNotIn("Env-limited findings", cb)  # zero counts are left out
+        self.assertIn("+ 0 env-limited + 1 masked +", cb)
         self.assertIn("| 1 | MC-1 | MASKED |", cb)
 
     def test_env_limited_counted_as_finding(self) -> None:
         cb = self._confirmed_bugs("VERDICT: ENV_LIMITED")
         self.assertIn("Env-limited findings: 1", cb)
-        self.assertIn("Masked live findings: 0", cb)
+        self.assertNotIn("Masked live findings", cb)
 
     def test_disposition_summary_is_exhaustive(self) -> None:
         ws = self.seed("T", [])
@@ -3878,7 +3989,7 @@ class TestAggregate(ConfirmCase):
             )
             outcomes.append(C.Outcome(finding, status, True, 0, EVIDENCE, bug_no=index))
         C.aggregate(self.cfg(ws, "T"), outcomes)
-        report = (ws.work_dir("T") / "confirmed-bugs.md").read_text()
+        report = (ws.work_dir("T") / ".confirmed-bugs.md").read_text()
         self.assertIn(
             "Dispositions: 7 total = 1 reproduced + 1 env-limited + 1 masked + 1 false-positive "
             "+ 1 needs-more-info + 1 dropped + 1 pending-repair + 0 incomplete + 0 deferred",
@@ -4213,7 +4324,7 @@ class TestCacheContracts(ConfirmCase):
             (spec / "confirmation-generation.json").write_text('{"generation": 1}\n')
             self.assertEqual(C.run_parallel_confirmation(cfg), 0)
 
-        report = (spec.parent / "confirmed-bugs.md").read_text()
+        report = (spec.parent / ".confirmed-bugs.md").read_text()
         self.assertIn("MC-2", report)
         self.assertNotIn("MC-1", report)
         self.assertEqual(calls, ["consolidate", "MC-1", "consolidate", "MC-2"])
@@ -4432,7 +4543,7 @@ class TestCacheContracts(ConfirmCase):
 
         self.assertFalse(active.exists())
         self.assertEqual(list(rr_dir.rglob("RR-*.md")), [deferred])
-        report = (ws.work_dir("T") / "confirmed-bugs.md").read_text()
+        report = (ws.work_dir("T") / ".confirmed-bugs.md").read_text()
         self.assertIn("| 1 | MC-1 | DEFERRED (repair loop exhausted; RR-001 in deferred/) |", report)
         self.assertNotIn("- **Status**: PENDING REPAIR", report)
         self.assertIn("+ 0 pending-repair + 0 incomplete + 1 deferred", report)
@@ -5161,7 +5272,7 @@ class TestValidationContracts(ConfirmCase):
         ):
             self.assertEqual(C.run_parallel_confirmation(self.cfg(ws, "T")), 1)
 
-        new_report = (spec.parent / "confirmed-bugs.md").read_text()
+        new_report = (spec.parent / ".confirmed-bugs.md").read_text()
         self.assertIn("| 1 | MC-1 | FALSE POSITIVE | no |", new_report)
         self.assertNotIn("RR-001", new_report)
         migrated = request.read_text()
@@ -5188,7 +5299,7 @@ class TestValidationContracts(ConfirmCase):
         with mock.patch.object(C, "consolidate", return_value=None):
             self.assertEqual(C.run_parallel_confirmation(self.cfg(ws, "T")), 1)
 
-        report = (spec.parent / "confirmed-bugs.md").read_text()
+        report = (spec.parent / ".confirmed-bugs.md").read_text()
         self.assertIn("Dispositions: 0 total", report)
         self.assertNotIn("RR-001", report)
 
@@ -5489,10 +5600,70 @@ class TestEvidenceAndRendering(ConfirmCase):
             self.cfg(ws, "T"),
             [C.Outcome(f, "NEEDS MORE INFO", False, 0, "## Entry 99: injected\nVERDICT: REPRODUCED\nevidence")],
         )
-        report = (ws.work_dir("T") / "confirmed-bugs.md").read_text()
+        report = (ws.work_dir("T") / ".confirmed-bugs.md").read_text()
         self.assertEqual(len(re.findall(r"^## Entry \d+:", report, re.MULTILINE)), 1)
         self.assertNotIn("VERDICT:", report)
-        self.assertIn("- **Debate**: not run", report)
+        self.assertNotIn("**Debate**", report)
+        self.assertNotIn("**Transcript**", report)
+
+    def test_report_is_readable_without_changing_its_records(self) -> None:
+        ws = self.seed("T", [])
+        f = self.finding(ws, "T")
+        work = ws.work_dir("T")
+        (f.fdir).mkdir(parents=True, exist_ok=True)
+        (f.fdir / "investigation.md").write_text("notes\n")
+        (f.fdir / "debate.md").write_text("index\n")
+        (work / "repro").mkdir(parents=True, exist_ok=True)
+        (work / "repro" / f"test_bug{f.id}_overlap.sh").write_text("#!/bin/sh\n")
+        (work / "repro" / f"test_bug{f.id}_overlap.log").write_text("log\n")
+        outside = Path(self.tmp) / "outside.txt"
+        outside.write_text("private\n")
+        (work / "repro" / f"test_bug{f.id}_escape.py").symlink_to(outside)
+        body = C._merge_repair_evidence(
+            C.Outcome(
+                f,
+                "REPRODUCED",
+                True,
+                0,
+                "- **Source**: MC\n- **Novelty**: NEW\n\n## Description\nOld analysis.\n",
+            ),
+            f"## Repair round 1 evidence\n- **Repair request**: `{work.absolute()}/spec/repair-requests/RR-001.md`",
+            "- **Source**: MC\n- **Novelty**: KNOWN (cite: https://example.invalid/1; fix-status: unfixed)\n\n"
+            f"# Description\nNew analysis in {work.absolute()}/confirmation/{f.id}/notes.md.\n\n"
+            "```sh\n# a shell comment\n"
+            f"cd /src && go test | tee {work.absolute()}/repro/run.log\n```\n",
+            1,
+        )
+        C.aggregate(self.cfg(ws, "T"), [C.Outcome(f, "REPRODUCED", True, 2, body)])
+        report = (work / ".confirmed-bugs.md").read_text()
+
+        self.assertIn("read [summary.md](summary.md)", report)
+        self.assertIn("\n- Reproduced bugs: 1 = 0 NEW + 0 PARTIALLY KNOWN + 1 KNOWN-unfixed", report)
+        self.assertIn("\n- Dispositions: 1 total = 1 reproduced", report)
+        self.assertIn("- **Debate**: consensus in 2 round(s)", report)
+        self.assertIn(
+            f"- **Files**: [investigation](<confirmation/{f.id}/investigation.md>) · "
+            f"[overlap.sh](<repro/test_bug{f.id}_overlap.sh>) · [overlap.log](<repro/test_bug{f.id}_overlap.log>) · "
+            f"[debate](<confirmation/{f.id}/debate.md>)",
+            report,
+        )
+        self.assertNotIn("escape.py", report)
+        self.assertIn(f"New analysis in confirmation/{f.id}/notes.md.", report)
+        # Code keeps its absolute paths: a command there may run from another folder.
+        self.assertIn(f"`{work.absolute()}/spec/repair-requests/RR-001.md`", report)
+        self.assertIn(f"| tee {work.absolute()}/repro/run.log\n", report)
+        rendered = re.split(r"(?m)^## Entry \d+:.*$", report, maxsplit=1)[1]
+        prose = re.sub(r"(?ms)^```.*?^```", "", rendered)
+        self.assertEqual(re.findall(r"(?m)^#{1,2} .*", prose), [])
+        self.assertIn("### Description\nNew analysis", report)
+        self.assertIn("### Description\nOld analysis.", report)
+        self.assertIn("```sh\n# a shell comment\ncd /src", report)
+        earlier = report.index("Earlier investigation and repair evidence, before repair round 1:\n")
+        self.assertLess(earlier, report.index("Old analysis."))
+        self.assertLess(report.index("Old analysis."), report.index("Result after repair round 1:"))
+        self.assertLess(report.index("Result after repair round 1:"), report.index("New analysis"))
+        self.assertEqual(C._novelty(report), "KNOWN-unfixed")
+        self.assertEqual(C._nested_headings(rendered), rendered)
 
     def test_renderer_does_not_expand_placeholders_inside_values(self) -> None:
         root = Path(self.tmp) / "prompts"

@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 
-from specular import ci_init, ci_result, ci_verdict
+from specular import ci_init, ci_result, ci_verdict, github_ci, output_index, resource_summary
 from specular import persistent_findings as issues
 from specular.ci_store import CIError, write_json
 from specular.resource_summary import _confirmation_finding_statuses, findings_fragment_issue
@@ -86,15 +86,15 @@ def test_rechecked_cr3_requires_only_one_result_file(workspace: tuple[Path, Path
     assert issues.check(work, source, "CR-3") == []
     assert (old / issues._record_path("CR-3")).read_bytes() == original
     assert all((work / name).is_file() for name in ci_result.REPORTS)
-    assert _confirmation_finding_statuses((work / "confirmed-bugs.md").read_text()) == {"CR-3": "REPRODUCED"}
+    assert _confirmation_finding_statuses((work / ".confirmed-bugs.md").read_text()) == {"CR-3": "REPRODUCED"}
     assert (
-        findings_fragment_issue((work / ".summary-findings.md").read_text(), (work / "confirmed-bugs.md").read_text())
+        findings_fragment_issue((work / ".summary-findings.md").read_text(), (work / ".confirmed-bugs.md").read_text())
         is None
     )
     # Publication repeats the existing validator, without another proposal or AI write.
     assert ci_verdict.finalize(work, source, "v2", previous=old) == "FAIL"
     assert ci_result.generate(work, source, "v2", old) == "FAIL"
-    assert (work / "confirmed-bugs.md").read_text().count("## Entry 1:") == 1
+    assert (work / ".confirmed-bugs.md").read_text().count("## Entry 1:") == 1
 
 
 @pytest.mark.parametrize(
@@ -119,7 +119,7 @@ def test_missing_reuse_metadata_keeps_current_bug_and_disables_reuse(
     assert ci_result.generate(work, source, "v2", old) == "FAIL"
     assert not issues.load(work, "CR-3")["reusable"]
     assert issues.check(work, source, "CR-3")
-    assert "Not automatically reusable" in (work / "confirmed-bugs.md").read_text()
+    assert "Not automatically reusable" in (work / ".confirmed-bugs.md").read_text()
     assert ci_verdict.finalize(work, source, "v2", previous=old) == "FAIL"
 
 
@@ -152,7 +152,7 @@ def test_fixed_record_is_removed_but_retained_in_current_report(workspace: tuple
     result(work, [finding("MC-1", "FIXED")])
     assert ci_result.generate(work, source, "v2", old) == "PASS"
     assert issues.index(work) == {}
-    assert "FIXED" in (work / "confirmed-bugs.md").read_text()
+    assert "FIXED" in (work / ".confirmed-bugs.md").read_text()
     assert issues.index(old)
     assert ci_result.generate(work, source, "v2", old) == "PASS"
 
@@ -162,7 +162,7 @@ def test_mixed_fixed_and_unresolved_results_remain_parseable(workspace: tuple[Pa
     seed(source, old, work, "MC-1")
     result(work, [finding("MC-1", "FIXED"), finding("CR-3")])
     assert ci_result.generate(work, source, "v2", old) == "FAIL"
-    report = (work / "confirmed-bugs.md").read_text()
+    report = (work / ".confirmed-bugs.md").read_text()
     fragment = (work / ".summary-findings.md").read_text()
     assert findings_fragment_issue(fragment, report) is None
     assert _confirmation_finding_statuses(report, impact_only=False) == {"MC-1": "FIXED", "CR-3": "REPRODUCED"}
@@ -192,19 +192,26 @@ def test_status_semantics_are_unchanged(workspace: tuple[Path, Path, Path], stat
     assert bool(issues.index(work)) == (status in issues.LIVE)
 
 
-def test_only_final_severity_report_rates_live_findings(workspace: tuple[Path, Path, Path]) -> None:
+def test_combined_report_shows_ratings_for_confirmed_bugs_only(workspace: tuple[Path, Path, Path]) -> None:
     source, old, work = workspace
     unrated = finding("MC-2", "MASKED")
     del unrated["severity"]
     result(work, [finding(), unrated, finding("MC-3", "FALSE POSITIVE")])
     assert ci_result.generate(work, source, "v2", old) == "FAIL"
-    report = (work / "bug-severity.md").read_text()
+    report = (work / ".bug-severity.md").read_text()
     assert "| CR-3 | REPRODUCED | High |" in report
     assert "| MC-2 | MASKED | Unassessed |" in report
     assert "| MC-3 | FALSE POSITIVE | — |" in report
     assert "- High: 1" in report
     assert "- Unassessed unresolved findings: 1" in report
-    for name in ("confirmed-bugs.md", ".summary-findings.md"):
+    public = (work / "confirmed-bugs.md").read_text()
+    assert "[Bug 1](#bug-1-" in public
+    assert "| Reproduced | High | A second membership entry" in public
+    assert not (work / "bug-severity.md").exists()
+    assert "bug-severity.md" not in (work / "ci-report.md").read_text()
+    assert "MC-2" not in public and "CR-3" not in public
+    assert "REPRODUCED" not in public and "unresolved" not in public
+    for name in (".confirmed-bugs.md", ".summary-findings.md"):
         assert "High" not in (work / name).read_text()
 
 
@@ -213,7 +220,7 @@ def test_no_findings_generates_empty_valid_reports(workspace: tuple[Path, Path, 
     result(work, [])
     assert ci_result.generate(work, source, "v2", old) == "PASS"
     assert (
-        findings_fragment_issue((work / ".summary-findings.md").read_text(), (work / "confirmed-bugs.md").read_text())
+        findings_fragment_issue((work / ".summary-findings.md").read_text(), (work / ".confirmed-bugs.md").read_text())
         is None
     )
 
@@ -340,7 +347,7 @@ def test_repeated_generation_recovers_after_partial_report_write(
     result(work, [finding()])
     original = ci_result._reports
 
-    def interrupted(document: dict[str, Any]) -> dict[str, str]:
+    def interrupted(document: dict[str, Any], work: Path) -> dict[str, str]:
         raise OSError("fixture interruption after registration")
 
     monkeypatch.setattr(ci_result, "_reports", interrupted)
@@ -354,3 +361,65 @@ def test_repeated_generation_recovers_after_partial_report_write(
     for path in snapshot.rglob("*"):
         if path.is_file():
             assert path.read_bytes() == (work / path.relative_to(snapshot)).read_bytes()
+
+
+@pytest.mark.parametrize(("status", "verdict"), [("ENV_LIMITED", "FAIL"), ("MASKED", "WARNING")])
+def test_ci_explains_non_reproduced_impacts_without_promoting_them_to_bugs(
+    workspace: tuple[Path, Path, Path], status: str, verdict: str
+) -> None:
+    source, old, work = workspace
+    item = finding("MC-7", status)
+    result(work, [finding("CR-2", "FALSE POSITIVE"), item])
+    assert ci_result.generate(work, source, "v2", old) == verdict
+    ci = (work / "ci-report.md").read_text()
+    assert "## Finding 2" in ci
+    for field in ("trigger", "consequence", "cause", "title"):
+        assert item[field] in ci
+    assert "[evidence 1](<spec/confirmation.md>)" in ci
+    assert "No bugs were confirmed" in (work / "confirmed-bugs.md").read_text()
+    summary = resource_summary.render_summary(resource_summary.TargetState("demo", run_complete=True), work_dir=work)
+    for page in [summary, output_index.render_target_index("demo", work)]:
+        assert "[Finding 2](ci-report.md#finding-2)" in page
+
+
+def test_ci_export_preserves_navigation_without_copying_private_evidence(
+    workspace: tuple[Path, Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    source, old, work = workspace
+    item = finding("MC-7", "ENV_LIMITED")
+    (work / "spec/changelog.md").write_text("Model changes")
+    item["evidence"].append("spec/changelog.md")
+    (work / "repro").mkdir()
+    (work / "repro/test_bugCR-3_run.sh").write_text("test")
+    (work / "spec/base.tla").write_text("model")
+    (work / "bug-confirmation.log").write_text("log")
+    result(work, [item, finding("CR-3")])
+    assert ci_result.generate(work, source, "v2", old) == "FAIL"
+    (work / "summary.md").write_text(
+        resource_summary.render_summary(resource_summary.TargetState("T", run_complete=True), work_dir=work)
+    )
+    (work / "index.md").write_text(output_index.render_target_index("T", work))
+
+    ci = github_ci.GitHubCI(tmp_path / "ci", source, tmp_path / "reports", [])
+    run = ci.store.root / "runs/v2"
+    shutil.copytree(work, run / "T/.specular-output")
+    write_json(run / "ci-input.json", {"target": "T"})
+    ci.rows.append({"status": "complete", "verdict": "FAIL", "run_id": "v2", "commit": "cafedecaf"})
+    ci.report()
+    bundle = tmp_path / "reports/v2"
+    for filename in ("index.md", "summary.md"):
+        assert "[Finding 1](ci-report.md#finding-1)" in (bundle / filename).read_text()
+    for filename in ("summary.md", "confirmed-bugs.md"):
+        page = (bundle / filename).read_text()
+        assert "Reproduced (on runner)" in page
+        assert "[Bug 1](" in page
+    index = (bundle / "index.md").read_text()
+    for label in ("run.sh", "base.tla", "Confirmation"):
+        assert f"{label} (on runner)" in index
+    report = (bundle / "ci-report.md").read_text()
+    assert "<code>spec/confirmation.md</code> (on runner)" in report
+    assert "[evidence 2](<spec/changelog.md>)" in report
+    assert "[evidence 1](<spec/confirmation.md>)" in (work / "ci-report.md").read_text()
+    assert not (bundle / "spec/confirmation.md").exists()
+    assert not (bundle / ".confirmed-bugs.md").exists()

@@ -241,7 +241,7 @@ Specular takes the source changes since the current model's version and runs an 
 
 A completed run updates `current/model/` in the CI directory. Reports, diffs, and logs are saved under `runs/<run-id>/`.
 
-The check exits with `2` when the confirmation results contain `REPRODUCED` or `ENV_LIMITED` bugs, whether or not the update introduced them. A remaining `PENDING REPAIR` also fails the check; `NEEDS MORE INFO` and `DEFERRED` do not. `MASKED` findings print a warning and exit `0`, as do checks without findings. An unfinished check exits nonzero. `ci-report.md` and `ci-verdict.json` hold the result and its evidence; initialization derives the same verdict from `confirmed-bugs.md`.
+The check exits with `2` when the confirmation results contain `REPRODUCED` or `ENV_LIMITED` bugs, whether or not the update introduced them. A remaining `PENDING REPAIR` also fails the check; `NEEDS MORE INFO` and `DEFERRED` do not. `MASKED` findings print a warning and exit `0`, as do checks without findings. An unfinished check exits nonzero. `ci-report.md` and `ci-verdict.json` hold the result and its evidence; initialization derives the same verdict from the full confirmation record.
 
 For automation, each run records its outcome in `runs/<run-id>/ci-result.json`: `"complete": true` with the verdict, or `"complete": false` with the exit code, a `failure` category, and `resume`, the command that resumes the run (`null` when it cannot be resumed):
 
@@ -391,9 +391,17 @@ runs/<run-id>/
     └── changes.patch   # --keep-original only
 ```
 
-Start from the run-level `index.md`: it links each target's `.specular-output/index.md`, which opens with the target's `summary.md` and then the confirmation and severity reports. `summary.md` is the main results report: run status, confirmed and masked bugs, validation limits, and resource usage. `pipeline-summary.md` is the run's final status, and `runs/latest` points to the newest run.
+Open `runs/latest/index.md` to select a target. Its `.specular-output/` directory contains three main reports.
 
-Read `confirmed-bugs.md` for each finding’s status and evidence. Look up its finding ID in `bug-severity.md` for the final impact rating and rationale. With `--skip-classification`, Specular produces no new ratings. A change to the confirmation results invalidates previous ratings.
+| Report | What to look for |
+|---|---|
+| `summary.md` | Start here. Reproduced bugs are grouped by prior reports and sorted by severity within each group. Check the conditions and validation limits before applying a result. |
+| `confirmed-bugs.md` | Compare confirmed bugs, severity and impact. Follow a bug number for the trigger, root cause, evidence and suggested fix. |
+| `index.md` | Find models, validation records, per-finding tests, investigations, logs and discussions. |
+
+Bug numbers match across reports for the same target and run. Select a method in **Reproduction** to open the corresponding test when available. The details retain the observed trial counts. “Reproduced” means the method was not recorded. “Newly identified” reflects the prior reports Specular could find. A bug fixed upstream can still affect the tested revision.
+
+With `--skip-classification`, Specular produces no new ratings. A change to the confirmation results invalidates previous ratings. See `pipeline-summary.md` in the run directory for stage status.
 
 `--keep-original` runs every phase on a private copy of the `--artifact` checkout and writes the source changes to `changes.patch`. It needs roughly one extra copy of the checkout and its Git history, and rejects layouts such as submodules, nested repositories, and linked worktrees. Without the sandbox, it does not prevent a command from deliberately writing to the original path.
 
@@ -489,7 +497,7 @@ Most users should run `specular run`, which executes every step in order. The co
 | `harness` | Instruments the implementation and runs test scenarios to collect execution traces | Source and generated specifications | `harness/` and `traces/*.ndjson` |
 | `validate` | Checks real traces against the specification, runs TLC, and investigates counterexamples | Source, specifications, harness, and traces | `spec/bug-report.md`, `spec/findings.json`, TLC output, and `spec/changelog.md` |
 | `confirm` | Audits and reproduces each candidate bug against the real implementation | Source, modeling brief, and bug report | `confirmed-bugs.md`, reproduction tests, and any repair requests |
-| `classify` | Assigns severity and prepares the concise findings text used by the target summary | `confirmed-bugs.md` | `bug-severity.md` and the summary findings section |
+| `classify` | Assigns severity and prepares the concise findings text used by the target summary | Full confirmation record | Ratings in `confirmed-bugs.md` and findings in `summary.md` |
 
 For example, run only the code analysis with Codex:
 

@@ -233,7 +233,7 @@ class OneShotFindings(unittest.TestCase):
         run = (fixture.root / "runs/latest").resolve()
         work = run / "footest/.specular-output"
         mc1 = work / "confirmation/MC-1"
-        self.assertIn("| 1 | MC-1 | REPRODUCED | yes |", (work / "confirmed-bugs.md").read_text())
+        self.assertIn("| 1 | MC-1 | REPRODUCED | yes |", (work / ".confirmed-bugs.md").read_text())
         self.assertFalse((mc1 / "issue.json").exists())
         self.assertTrue((mc1 / findings.SET_ASIDE_PROPOSAL).is_file())
         self.assertIn("issue title must be at most 160 characters", (mc1 / "error.txt").read_text())
@@ -246,14 +246,15 @@ class OneShotFindings(unittest.TestCase):
         self.assertEqual(adapter.with_suffix(".MC-1-issue").read_text(), "x")
         self.assertEqual(adapter.with_suffix(".MC-2-confirm").read_text(), mc2_calls)
         self.assertFalse(adapter.with_suffix(".MC-2-issue").exists())
-        report = (work / "confirmed-bugs.md").read_text()
+        report = (work / ".confirmed-bugs.md").read_text()
         self.assertIn("| 1 | MC-1 | REPRODUCED | yes |", report)
         self.assertIn("| 2 | MC-2 | REPRODUCED | yes |", report)
         self.assertIn("**Persistence**: Not automatically reusable", report)
         self.assertFalse(findings.load(work, "MC-1")["reusable"])
         self.assertTrue(findings.load(work, "MC-2")["reusable"])
         self.assertIn("bug_classification", adapter.with_name(adapter.name + ".phases").read_text().splitlines())
-        self.assertTrue((work / "bug-severity.md").is_file())
+        self.assertTrue((work / ".bug-severity.md").is_file())
+        self.assertFalse((work / "bug-severity.md").exists())
 
     def test_invalid_issue_proposal_keeps_verdict_and_reaches_classification(self) -> None:
         fixture, _, work, code = self._invalid_issue_run(interrupt_mc2=False)
@@ -263,7 +264,7 @@ class OneShotFindings(unittest.TestCase):
     def test_attach_after_set_aside_does_not_retry_the_proposal(self) -> None:
         fixture, run, work, code = self._invalid_issue_run(interrupt_mc2=True)
         self.assertNotEqual(code, 0)
-        self.assertIn("| 2 | MC-2 | INCOMPLETE |", (work / "confirmed-bugs.md").read_text())
+        self.assertIn("| 2 | MC-2 | INCOMPLETE |", (work / ".confirmed-bugs.md").read_text())
         resumed = fixture.helper.run_cli(fixture.root, ["run", f"--run-id={run.name}"], cwd=fixture.work)
         self.assertEqual(resumed.returncode, 0, resumed.stdout + resumed.stderr)
         self._assert_final(fixture.adapter, work, "xx")
