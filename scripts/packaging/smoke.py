@@ -25,6 +25,7 @@ COMMANDS = [
     "analyze",
     "specgen",
     "harness",
+    "explore",
     "validate",
     "confirm",
     "classify",

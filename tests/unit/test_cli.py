@@ -43,6 +43,7 @@ commands:
   analyze    Phase 1 - static code analysis -> modeling brief
   specgen    Phase 2 - generate TLA+ specs from the modeling brief
   harness    Phase 2.5 - instrument the system + collect traces
+  explore    Generate a concrete test path with Apalache
   validate   Phase 3 - trace validation + model checking (bug hunting)
   confirm    Phase 4a - confirm & reproduce model-checking bugs
   classify   Phase 4b - assign severity tiers to confirmed bugs
@@ -103,9 +104,10 @@ class TestDispatch(CaptureExec):
                 self.execs.clear()
                 rc = cli.main([cmd, "--flag", "a|b|c|d"])
                 self.assertEqual(rc, 0)
+                interpreter = sys.executable if cmd == "explore" else "bash"
                 self.assertEqual(
                     self.execs,
-                    [["bash", str(cli.SCRIPTS_DIR / script), "--flag", "a|b|c|d"]],
+                    [[interpreter, str(cli.SCRIPTS_DIR / script), "--flag", "a|b|c|d"]],
                 )
 
     def test_args_forwarded_verbatim_no_reparsing(self) -> None:

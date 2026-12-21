@@ -40,6 +40,7 @@ COMMANDS: list[tuple[str, str, str]] = [
     ("analyze", "launch/launch_code_analysis.sh", "Phase 1 - static code analysis -> modeling brief"),
     ("specgen", "launch/launch_spec_generation.sh", "Phase 2 - generate TLA+ specs from the modeling brief"),
     ("harness", "launch/launch_harness_generation.sh", "Phase 2.5 - instrument the system + collect traces"),
+    ("explore", "tlc/explore.py", "Generate a concrete test path with Apalache"),
     ("validate", "launch/launch_spec_validation.sh", "Phase 3 - trace validation + model checking (bug hunting)"),
     ("confirm", "launch/launch_bug_confirmation.sh", "Phase 4a - confirm & reproduce model-checking bugs"),
     ("classify", "launch/launch_bug_classification.sh", "Phase 4b - assign severity tiers to confirmed bugs"),
@@ -100,7 +101,8 @@ def main(argv: list[str] | None = None) -> int:
     for cmd, script, _ in COMMANDS:
         if sub == cmd:
             warn_without_timeout(sub, rest)
-            return _exec(["bash", str(SCRIPTS_DIR / script), *rest])
+            interpreter = sys.executable if script.endswith(".py") else "bash"
+            return _exec([interpreter, str(SCRIPTS_DIR / script), *rest])
     sys.stderr.write(f"{PROG}: unknown command '{sub}'\n\n")
     sys.stderr.write(help_text())
     return 2

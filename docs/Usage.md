@@ -447,6 +447,30 @@ Use `-w auto` or `-w 1` for one solver and `-D` to check deadlocks. The `-m` hea
 
 Specular disables local `.apalache.json` overrides and rejects TLC configurations with `CONSTRAINT`, `ACTION_CONSTRAINT`, `SYMMETRY`, `VIEW`, `ALIAS` or `POSTCONDITION`, which Apalache 0.63 ignores, and with `PROPERTY`, because Apalache ignores fairness. Apalache reads a name that starts with one of these keywords, such as `VIEW_SAFE`, as the keyword, so rename such definitions. Use TLC when a check depends on these directives. Implementation trace validation still uses TLC.
 
+#### Generate a path for a harness
+
+Use `specular explore` to ask Apalache for one concrete execution of a sequence of transitions. This is a separate, opt-in command. It uses a running [Apalache JSON-RPC explorer](https://github.com/apalache-mc/apalache/tree/main/json-rpc), so you can reuse one server across test cases.
+
+From the repository root, start Apalache in a separate terminal. Use an isolated development environment where only the local client can reach the port. Apalache 0.63.0 can listen on all interfaces.
+
+```bash
+apalache-mc server --server-type=explorer --port=8822
+```
+
+List the available transitions, then generate a path and replay it against SQLite.
+
+```bash
+specular explore examples/explore/Transactions.tla --list
+specular explore examples/explore/Transactions.tla Begin Write Commit Begin Write Rollback > path.itf.json
+python3 examples/explore/replay.py < path.itf.json > observed.ndjson
+```
+
+The [example harness](../examples/explore/replay.py) passes the solver's chosen write inputs to SQLite. It reads the value and transaction status back after each operation, emits the observed events and exits with an error on the first mismatch. A rollback should restore the previously committed value.
+
+For your own system, supply a typed module with `Init` and `Next`. Give each branch a TLA+ label, for example `Next == (Put:: Enqueue) \/ (Take:: Dequeue)`, or select transitions by their indices from `--list`. Use `--initial` to select among multiple initial transitions and repeat `--module FILE` for imported modules. The explorer reads these sources directly without a TLC configuration. Use `--port` for a different local port and `--timeout` for the solver limit in seconds per step.
+
+The output is one [ITF trace](https://apalache-mc.org/docs/adr/015adr-trace.html). Each state's `#meta.action` records the label or index you supplied, starting with `Init` by default. A disabled or unknown step fails the command without printing a partial trace. Use the trace as input to your harness. Only the implementation's observations belong in `traces/*.ndjson`.
+
 ### WarpSpec
 
 TLC is the default. [WarpSpec](https://github.com/praveenperera/warpspec) is an experimental backend for model checking and simulation (tested with 0.4.0). Put the `warpspec` executable on `PATH` or in `lib/` under the [tool directory](#tool-and-data-directories) shown by `specular setup --check`. A checkout uses its own `lib/`. Specular checks `lib/` first.
