@@ -14,11 +14,11 @@ if __package__ in (None, ""):
 from specular import ci_init, ci_verdict
 from specular import persistent_findings as issues
 from specular.ci_store import CIError, read_json, write_json
+from specular.finding_reports import SEVERITIES
 
 FILENAME = "spec/final-result.json"
 VERSION_KEY = "final_result_version"
 REPORTS = ("ci-report.md", "confirmed-bugs.md", "bug-severity.md", ".summary-findings.md")
-SEVERITIES = ("Critical", "High", "Medium", "Low")
 
 
 def enabled(inputs: dict[str, Any]) -> bool:
@@ -216,7 +216,8 @@ def _reports(document: dict[str, Any]) -> dict[str, str]:
             confirmed.append("- **Persistence**: Not automatically reusable; reuse metadata is incomplete or invalid.")
         confirmed.append("")
         impact = finding["consequence"].replace("|", "\\|")
-        severity.append(f"| {number} | {fid} | {status} | {finding.get('severity') or '—'} | {impact} |")
+        rating = finding.get("severity") or ("Unassessed" if status in issues.LIVE else "—")
+        severity.append(f"| {number} | {fid} | {status} | {rating} | {impact} |")
         if status in issues.LIVE:
             fragment.append(f"- **{fid} — {finding['title']}** — Status: `{status}`. Impact: {finding['consequence']}.")
     fragment.extend(

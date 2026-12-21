@@ -24,6 +24,8 @@ from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
+from specular.finding_reports import IMPACT_STATUSES, confirmation_entries, contains_rating
+
 STATE_FILENAME = ".resource-summary-state.json"
 SUMMARY_FILENAME = "summary.md"
 FINDINGS_SUMMARY_FILENAME = ".summary-findings.md"
@@ -74,20 +76,6 @@ MAIN_PHASE = PhaseDefinition("main", "Main session (Phases 1-3)", ("main.usage.j
 PHASE_BY_KEY[MAIN_PHASE.key] = MAIN_PHASE
 
 _TURN_USAGE_RE = re.compile(r"^turn[0-9]{2}_(?:A|B|A-repair|A-issue|A-verdict|B-verdict)\.usage\.json$")
-_FINDING_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
-_IMPACT_FINDING_STATUSES = frozenset({"REPRODUCED", "MASKED", "ENV_LIMITED"})
-_REPORT_STATUSES = (
-    "PENDING REPAIR",
-    "FALSE POSITIVE",
-    "NEEDS MORE INFO",
-    "ENV_LIMITED",
-    "REPRODUCED",
-    "INCOMPLETE",
-    "DEFERRED",
-    "DROPPED",
-    "FIXED",
-    "MASKED",
-)
 CLASSIFICATION_SKIPPED_LIMIT = "Final findings reporting was skipped."
 
 
@@ -1015,7 +1003,9 @@ def render_summary(
         "",
         "## Detailed reports",
         "",
-        *_report_links(work_dir, complete=state.run_complete),
+        *_report_links(
+            work_dir, complete=state.run_complete, classification_skipped=CLASSIFICATION_SKIPPED_LIMIT in limits
+        ),
         "",
         "## Resource usage",
         "",
@@ -1238,6 +1228,8 @@ def findings_fragment_issue(content: str, confirmed_bugs: str | None = None) -> 
         return "contains an unexpected heading"
     if re.search(r"(?i)\b(?:https?://|www\.)", content) or any(pattern.search(content) for pattern in _LINK_MARKUP_RES):
         return "contains a URL or link markup"
+    if contains_rating(content):
+        return "contains a severity rating"
     if confirmed_bugs is not None:
         expected = _confirmation_finding_statuses(confirmed_bugs)
         if expected is None:
@@ -1251,46 +1243,10 @@ def findings_fragment_issue(content: str, confirmed_bugs: str | None = None) -> 
 
 
 def _confirmation_finding_statuses(content: str, *, impact_only: bool = True) -> dict[str, str] | None:
-    # Only the disposition table counts; a table quoted inside Entry evidence does not.
-    first_detail = re.search(r"(?m)^##\s+(?:Bug|Entry)\s+\d+\s*:", content)
-    lines = content[: first_detail.start() if first_detail else len(content)].splitlines()
-    headers = [
-        index
-        for index, line in enumerate(lines)
-        if line.strip() == "| Entry | Finding | Status | Counts as final bug? |"
-    ]
-    if len(headers) != 1 or headers[0] + 1 >= len(lines):
+    entries = confirmation_entries(content)
+    if entries is None:
         return None
-    separator = [cell.strip() for cell in lines[headers[0] + 1].strip().strip("|").split("|")]
-    if len(separator) != 4 or any(re.fullmatch(r":?-{3,}:?", cell) is None for cell in separator):
-        return None
-    statuses: dict[str, str] = {}
-    seen: set[str] = set()
-    for line in lines[headers[0] + 2 :]:
-        if not line.strip():
-            break
-        if not line.lstrip().startswith("|"):
-            return None
-        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
-        if len(cells) != 4 or not cells[0].isdigit():
-            return None
-        finding_id = cells[1]
-        if _FINDING_ID_RE.fullmatch(finding_id) is None or finding_id in {".", ".."} or finding_id in seen:
-            return None
-        seen.add(finding_id)
-        status = next(
-            (
-                candidate
-                for candidate in _REPORT_STATUSES
-                if cells[2] == candidate or cells[2].startswith(f"{candidate} (")
-            ),
-            None,
-        )
-        if status is None:
-            return None
-        if not impact_only or status in _IMPACT_FINDING_STATUSES:
-            statuses[finding_id] = status
-    return statuses
+    return {fid: entry.status for fid, entry in entries.items() if not impact_only or entry.status in IMPACT_STATUSES}
 
 
 def _fragment_finding_statuses(content: str, start: int, end: int) -> dict[str, str] | None:
@@ -1330,7 +1286,7 @@ def _fragment_finding_statuses(content: str, start: int, end: int) -> dict[str, 
     return statuses if status_fields == len(statuses) else None
 
 
-def _report_links(work_dir: Path | None, *, complete: bool) -> list[str]:
+def _report_links(work_dir: Path | None, *, complete: bool, classification_skipped: bool) -> list[str]:
     reports = (
         ("Confirmation report", "confirmed-bugs.md"),
         ("Severity report", "bug-severity.md"),
@@ -1348,6 +1304,8 @@ def _report_links(work_dir: Path | None, *, complete: bool) -> list[str]:
         lines.append("- [Incremental CI report](ci-report.md)")
     for label, filename in reports:
         if work_dir is not None and _safe_regular_file(work_dir, work_dir / filename):
+            if classification_skipped and filename == "bug-severity.md":
+                label = "Previous severity report"
             lines.append(f"- [{label}]({filename})")
         else:
             lines.append(f"- {label}: -")

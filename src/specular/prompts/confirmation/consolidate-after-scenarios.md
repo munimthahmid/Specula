@@ -29,7 +29,7 @@ do not drop, merge, or re-judge any of them.
 Use the installed Specular skill {{validation_workflow_skill}}. Within it, read and follow the
 findings JSON format. The top-level object uses
 `generated_by: "consolidate"` and the list key `findings`. Each entry: `id`
-(unique, filesystem-safe), `title`, `source`, `scenario`, `severity`,
+(unique, filesystem-safe), `title`, `source`, `scenario`,
 `invariant`, `config`, `counterexample`, `affected_code` (file:line list),
 `summary` (3-5 self-contained sentences), and `confirm_first_match`.
 

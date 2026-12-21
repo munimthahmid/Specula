@@ -49,7 +49,7 @@ more MC candidates — same mechanism, same code site (compare the Scenario's ci
 
 Do NOT drop a Scenario for being "defensive coding", "test-coverage", "liveness
 only", or "probably not a bug" — those are candidates too; confirmation
-decides. Do NOT apply the code-review×already-known pre-filter here (it
+decides. Do NOT apply the code-review × known pre-filter here (it
 needs an issue-tracker search — leave it to confirmation). Removing DUPLICATES is
 the only removal you do.
 
@@ -57,7 +57,7 @@ the only removal you do.
 Use the installed Specular skill {{validation_workflow_skill}}. Within it, read and follow the
 findings JSON format. The top-level object uses
 `generated_by: "consolidate"` and the list key `findings`. Each entry: `id`
-(unique, filesystem-safe), `title`, `source`, `scenario`, `severity`,
+(unique, filesystem-safe), `title`, `source`, `scenario`,
 `invariant`/`config`/`counterexample` (null for code-review), `affected_code`
 (file:line list), `summary` (3-5 self-contained sentences), optional
 `dedup_note`, and `ledger_ids` (list, possibly empty). The top-level object also

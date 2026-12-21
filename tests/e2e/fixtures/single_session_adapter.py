@@ -51,7 +51,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src"))
 
 from specular.context_control import TOKEN_ENV, YIELD_PREFIX, request_compaction, request_confirmation
-from specular.resource_summary import _confirmation_finding_statuses
+from specular.finding_reports import IMPACT_STATUSES, confirmation_entries
 
 here = Path(__file__).resolve().parent
 options = dict(arg[2:].split("=", 1) for arg in sys.argv[1:] if arg.startswith("--") and "=" in arg)
@@ -362,8 +362,22 @@ elif phase == "bug_classification":
         resume.write_text(json.dumps({"adapter": adapter, "session_id": f"classify-{target}"}))
     event("start", "classify", target=target)
     block("classify")
-    statuses = _confirmation_finding_statuses((work / "confirmed-bugs.md").read_text()) or {}
-    (work / "bug-severity.md").write_text("# Severity Classification\n\n## Summary\n\n## Per-entry classification\n")
+    entries = confirmation_entries((work / "confirmed-bugs.md").read_text())
+    assert entries is not None
+    statuses = {fid: row.status for fid, row in entries.items() if row.status in IMPACT_STATUSES}
+    reproduced = sum(status == "REPRODUCED" for status in statuses.values())
+    rows = "".join(
+        f"| {row.number} | {fid} | {row.rendered_status} | {'High' if fid in statuses else '—'} | Fixture only. |\n"
+        for fid, row in entries.items()
+    )
+    (work / "bug-severity.md").write_text(
+        "# Severity Classification\n\n## Summary\n\n"
+        f"- Total entries: {len(entries)}\n- Reproduced bugs: {reproduced}\n"
+        f"- Severity-bearing findings: {len(statuses) - reproduced}\n"
+        f"- Critical: 0\n- High: {len(statuses)}\n- Medium: 0\n- Low: 0\n"
+        f"- No-severity dispositions: {len(entries) - len(statuses)}\n\n## Per-entry classification\n\n"
+        "| Entry | Finding | Status | Severity | Reasoning |\n|---|---|---|---|---|\n" + rows
+    )
     bullets = "".join(f"- **{fid} — fixture** — Status: {status}. Fixture only.\n" for fid, status in statuses.items())
     (work / ".summary-findings.md").write_text(
         f"Fixture classification of {len(statuses)} finding(s).\n\n## Findings\n\n"
@@ -383,7 +397,7 @@ else:
     if repo:
         repo_file.write_text(repo[1])
     repo_path = Path(repo_file.read_text())
-    (repo_path / "worker.txt").write_text(name)
+    assert (repo_path / "logic.txt").is_file()
     block(f"worker-{name}")
     if (here / f"quota-after-{name}").exists():
         (here / "quota-over").touch()

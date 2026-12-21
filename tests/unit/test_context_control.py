@@ -197,7 +197,7 @@ def test_internal_yield_compacts_and_continues_original_session(
         assert usage["total_cost_usd"] is None
 
 
-@pytest.mark.parametrize("agent", ["claude-code", "codex", "copilot-cli"])
+@pytest.mark.parametrize("agent", ["claude-code", "codex", "copilot-cli", "opencode"])
 def test_sandboxed_round_skips_compaction_and_keeps_its_usage_complete(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -211,7 +211,7 @@ def test_sandboxed_round_skips_compaction_and_keeps_its_usage_complete(
     real_src = Path(control.__file__).resolve().parents[1]
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    for cli in ("claude", "codex", "copilot"):
+    for cli in ("claude", "codex", "copilot", "opencode"):
         (bin_dir / cli).write_text(f"#!/bin/sh\necho {cli} >> {tmp_path / 'started'}\n")
         (bin_dir / cli).chmod(0o755)
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
@@ -258,9 +258,10 @@ def test_sandboxed_round_skips_compaction_and_keeps_its_usage_complete(
     assert "if it was skipped, do not request it again." in (work / "continue-seen.md").read_text()
     usage = json.loads(log.with_suffix(".usage.json").read_text())
     assert usage["usage_complete"] is True
-    # Codex and Copilot report the whole native session; Claude Code reports each launch.
-    assert usage["total_cost_usd"] == (3.0 if agent == "claude-code" else 2.0)
-    assert usage["usage"]["total_tokens"] == (300 if agent == "claude-code" else 200)
+    # Codex and Copilot report the whole native session; Claude Code and OpenCode report each launch.
+    per_launch = agent in ("claude-code", "opencode")
+    assert usage["total_cost_usd"] == (3.0 if per_launch else 2.0)
+    assert usage["usage"]["total_tokens"] == (300 if per_launch else 200)
 
 
 @pytest.mark.parametrize("agent", ["claude-code", "copilot-cli"])
@@ -423,7 +424,7 @@ async def test_compactor_never_starts_a_sandboxed_cli_outside_the_sandbox(
 
     result = await native.compact(state, tmp_path / "log")
 
-    if sandbox.lower() == "on" and agent in ("agy", "claude-code", "codex", "copilot-cli"):
+    if sandbox.lower() == "on" and agent in ("agy", "claude-code", "codex", "copilot-cli", "opencode"):
         note = f"SPECULAR_SANDBOX=on, and compacting would start {agent} outside the sandbox"
         assert result == {"status": "skipped", "error": note}
         assert started == []

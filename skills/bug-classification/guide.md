@@ -25,26 +25,20 @@ Classify each status exactly as follows:
 
 ## Severity rubric
 
-Severity is a property of **what the defect does to the system**, not of how easy it was to reproduce. An `ENV_LIMITED` finding can still be Critical when its sound production-impact argument establishes Critical harm. A `MASKED` finding is classified by the consequence the real defect would expose if the named mask were absent; keep the mask explicit in the reasoning.
+Rate the most serious consequence supported by the evidence under realistic conditions. Consider who is affected, how long the harm lasts and how recovery works. None of these factors alone sets a threshold. A single lost acknowledged write can be Critical even if it affects one client. An incorrect result that stays on record can be High if the harm is confined to one task.
 
-| Tier | When to assign |
-|---|---|
-| **Critical** | Externally observable corruption, crash, hang, or deadlock with persistent client-side impact and no automatic recovery. Examples: data inconsistency across replicas after a single fault, signature verification failure on legitimate input, election that elects two leaders, lost-wakeup deadlock under realistic concurrency. |
-| **High** | Externally observable but bounded harm OR internal invariant violation that demonstrably propagates to external effect. Examples: single failed response a client can retry, recoverable hang that times out, off-by-one that affects one slot/round, term-monotonicity break on crash-restart, missing leader check, missing quorum check, panic on attacker-controlled input. |
-| **Medium** | Internal invariant violation without a directly demonstrated external effect, but with downstream risk. Examples: commit idempotency missing (re-commit produces same result so no harm today, but future code change could expose), ordering non-determinism (HashMap iteration), cache freshness gap (downstream read might be stale under specific composition). |
-| **Low** | Hygiene / defensive coding gap / hardening recommendation. Examples: unused defensive guard, redundant lock, code-smell that the surrounding code already catches before any state escapes, deprecated path that is reachable but caught by a downstream guard. |
+| Tier | When to assign | Examples |
+|---|---|---|
+| **Critical** | Severe loss of core correctness, data integrity or availability. | Losing committed data, committing conflicting decisions, or a service-wide deadlock that requires a restart. |
+| **High** | Substantial but bounded harm to users or callers. | A failed request that the caller can retry, an incorrect evaluation for one run, or an unintended duplicate operation with limited effects. |
+| **Medium** | Limited functional or performance impact, or an internal defect with a concrete downstream risk. | Incorrect retry pacing that adds measurable delay, or a stale internal value with an identified path to a downstream reader. |
+| **Low** | Negligible practical impact on normal use. | A small rounding discrepancy that leaves scheduling decisions and results unchanged. |
 
-When in doubt between two tiers, prefer the higher tier and explain the uncertainty in the Reasoning. The downstream submission filter will downgrade if needed; over-classification is recoverable, under-classification is not.
+A defect type, trigger, novelty or ease of reproduction never sets the tier. If the evidence leaves room for doubt, explain the uncertainty in Reasoning. Ignore any rating in a historical input and omit comparisons with earlier ratings.
 
 ## Severity is independent of reproduction status
 
-This is the central rule that separates classification from confirmation:
-
-- A **REPRODUCED Critical** bug → primary submission.
-- A **REPRODUCED Low** bug → record but probably not submitted.
-- An **ENV_LIMITED Critical** finding → Critical severity, while remaining explicitly unreproduced in this environment.
-- A **MASKED Medium** finding → Medium severity, while naming the mechanism that currently masks the consequence.
-- A disposition (`FALSE POSITIVE`, `NEEDS MORE INFO`, `DROPPED`, `PENDING REPAIR`, `DEFERRED`, or `INCOMPLETE`) → no severity (`—`).
+For `ENV_LIMITED`, use the supported production consequence and name the environment limit. For `MASKED`, assess the consequence without the demonstrated mask and name that mask. Preserve both statuses.
 
 ## Classification process
 
@@ -52,7 +46,7 @@ For each entry in `confirmed-bugs.md`:
 
 1. Read the entry's Status and its available Description, Trigger scenario, Developer intent investigation, Reproduction result, and Recommendation fields.
 2. If its status is `REPRODUCED`, `ENV_LIMITED`, or `MASKED`, identify the **worst observable consequence** the defect enables under realistic conditions. "Realistic" means: code path is reachable from the system's public interface, faults assumed are within the system's stated fault model, attacker capability (if Byzantine) is within the model's threat model.
-3. For those bugs/findings, match to the rubric and write a 1–2 sentence Reasoning that names the consequence and the conditions under which it appears. For `ENV_LIMITED`, cite the production-impact argument; for `MASKED`, name the mask.
+3. For those bugs/findings, explain in 1–2 sentences what triggers the consequence and why its impact warrants this tier. Include the scope or recovery behavior when it affects the decision. For `ENV_LIMITED`, cite the production-impact argument; for `MASKED`, name the mask.
 4. For every other status, use Severity `—` and briefly state that the Phase 4 disposition is not severity-bearing. Do not re-decide it.
 
 Do not re-do Phase 4a's investigation. If you find that Phase 4a's Status is wrong, do not change it — note the concern in the Reasoning and leave the Status alone. Phase 4a is the authority on Status; Phase 4b is the authority on Severity.
@@ -91,6 +85,8 @@ Write to `<work_dir>/bug-severity.md` with exactly this structure:
 - **Severity** column: one of `Critical` / `High` / `Medium` / `Low` for `REPRODUCED`, `ENV_LIMITED`, and `MASKED`; exactly `—` for every disposition status.
 - **Reasoning** column: for a bug/finding, name the consequence and trigger surface; for a disposition, briefly state why it has no severity. Avoid restating the entry verbatim.
 
+Use the exact field names and table columns above. Escape any literal pipe in Reasoning as `\|`. For zero entries, keep the table header and separator and set all counts to zero.
+
 The Summary section at the top is mandatory. `Total entries = Reproduced bugs + Severity-bearing findings + No-severity dispositions`, and `Critical + High + Medium + Low = Reproduced bugs + Severity-bearing findings`.
 
 ## Classification boundaries
@@ -104,9 +100,7 @@ The Summary section at the top is mandatory. `Total entries = Reproduced bugs + 
 
 ## Edge cases
 
-- **Composition bugs**: a bug whose impact only manifests when combined with another bug. Classify on the combined impact, not on the individual bug's surface. Note the composition in Reasoning.
-- **Byzantine-only bugs**: in BFT systems, a bug exploitable only by a Byzantine node within the threat model is still High / Critical depending on impact. Honest-only failure modes typically rank lower.
-- **Liveness vs safety**: a liveness violation (deadlock, livelock, starvation) under realistic load is at least High. A safety violation is at least High (often Critical).
+- **Composition bugs**: a bug whose impact only manifests when combined with another bug. Use the combined impact only if the evidence supports the entire sequence under realistic conditions. Name the dependency in Reasoning.
 - **Documented design vs bug**: if Phase 4a set `FALSE POSITIVE`, use `—`; if Phase 4a kept it `REPRODUCED`, classify on its actual impact and let Reasoning note the disagreement.
 - **Entry count mismatch**: if `confirmed-bugs.md` has 8 `## Entry N:` headers, the output table must have 8 rows. Preserve the input identifiers; do not silently repair the Phase 4 report.
 

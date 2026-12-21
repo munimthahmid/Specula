@@ -28,26 +28,16 @@ class InitializationVerdict(unittest.TestCase):
             "| 1 | MC-1 | ENV_LIMITED | no |\n\n"
             "## Entry 1: Fixture\n\n- **Finding ID**: MC-1\n- **Status**: ENV_LIMITED\n"
         )
-        summary = (
-            "One fixture finding.\n\n## Findings\n\n"
-            "- **MC-1: Fixture** — Status: ENV_LIMITED. Fixture evidence only.\n\n"
-            "## Validation limits\n\nNo real verification performed.\n"
+        adapter = fixture.helper._ci_init_adapter(fixture.root, findings=(("MC-1", "ENV_LIMITED"),))
+        script = adapter.read_text().replace(
+            "  bug_confirmation_turn)\n",
+            f'  bug_confirmation) printf %s {shlex.quote(report)} > "$SPECULAR_WORK_DIR/confirmed-bugs.md" ;;\n'
+            "  bug_confirmation_turn)\n",
         )
-        helper = fixture.adapter.with_suffix(".init-verdict.py")
-        helper.write_text(
-            "import sys\nfrom pathlib import Path\nwork=Path(sys.argv[1])\n"
-            f"(work/'confirmed-bugs.md').write_text({report!r})\n"
-            f"(work/'.summary-findings.md').write_text({summary!r})\n"
+        adapter.write_text(script)
+        result = fixture.run_ci(
+            "--ci-init", "--legacy-confirm", "--agent=fake", f"--artifact={fixture.source}", "footest"
         )
-        script = fixture.adapter.read_text().replace(
-            "esac\n",
-            "esac\n"
-            'if [ "$SPECULAR_PHASE" = bug_classification ]; then\n'
-            f'  python3 {shlex.quote(str(helper))} "$SPECULAR_WORK_DIR"\n'
-            "fi\n",
-        )
-        fixture.adapter.write_text(script)
-        result = fixture.run_ci("--ci-init", "--agent=fake", f"--artifact={fixture.source}", "footest")
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertEqual(CIStore(fixture.ci).current()["verdict"], "FAIL")
         self.assertTrue((fixture.ci / "current/model/spec/base.tla").is_file())

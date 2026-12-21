@@ -25,7 +25,6 @@
 
 ## Bug #28: BAR_CANCELLED Overwrite in gomp_barrier_handle_tasks
 
-- **Severity**: Medium (code defect; checking builds: assertion failure at bar.c:521; production builds: no observable impact due to `team_cancelled` fallback)
 - **Status**: Not yet reported upstream
 - **Root cause**: `gomp_increment_gen` unconditionally strips all flag bits including BAR_CANCELLED
 
@@ -140,7 +139,6 @@ Note: The model found this violation on the cancel barrier path (`BAR_CANCEL_INC
 
 ## Bug #29: Missing BAR_TASK_PENDING in omp_fulfill_event (Deadlock)
 
-- **Severity**: Critical (deterministic deadlock in production builds)
 - **Affects**: All GCC versions since 11 (commit d656bfda, Feb 2021). Unfixed in GCC trunk as of March 2026.
 - **Affects all barrier implementations**: centralized (Linux), flat (NVIDIA patch), POSIX — all use identical BAR_TASK_PENDING gating
 - **Status**: Reported upstream — https://gcc.gnu.org/bugzilla/show_bug.cgi?id=124620

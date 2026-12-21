@@ -61,6 +61,7 @@ if __package__:
     from .utils.text import failure_reason
     from .utils.transient import (
         AUTH_REFRESH_FAILURE_RC,
+        STALL_TIMEOUT_RC,
         TRANSIENT_FAILURE_RC,
         final_diagnostic_has_auth_refresh_failure,
         final_diagnostic_has_transient_failure,
@@ -95,6 +96,7 @@ else:
     from utils.text import failure_reason  # type: ignore[import-not-found, no-redef]
     from utils.transient import (  # type: ignore[import-not-found, no-redef]
         AUTH_REFRESH_FAILURE_RC,
+        STALL_TIMEOUT_RC,
         TRANSIENT_FAILURE_RC,
         final_diagnostic_has_auth_refresh_failure,
         final_diagnostic_has_transient_failure,
@@ -923,8 +925,8 @@ def main(argv: list[str]) -> int:
             reason = "" if spawn_failed else _failure_reason(result, plain_tail, plain_tail_lines, log_file, raw_json)
             if reason:
                 print(f"claude-code adapter: CLI exited with status {cli_rc}: {reason}", file=sys.stderr)
-            # Both are Specular retry contracts, never native CLI passthroughs.
-            return 1 if cli_rc in (TRANSIENT_FAILURE_RC, AUTH_REFRESH_FAILURE_RC) else cli_rc
+            # Retry contracts are normalized by adapters, never native CLI passthroughs.
+            return 1 if cli_rc in (TRANSIENT_FAILURE_RC, AUTH_REFRESH_FAILURE_RC, STALL_TIMEOUT_RC) else cli_rc
         return 1 if stream_failed or postprocess_failed else 0
     finally:
         if hidden_activity_log is not None:

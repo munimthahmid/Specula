@@ -18,6 +18,12 @@ TRANSIENT_FAILURE_RC = 74
 # the winner's fresh credentials. A login that is genuinely dead fails the same
 # way, so the phase runner resumes this status only a few times.
 AUTH_REFRESH_FAILURE_RC = 72
+# A hung CLI invocation terminated by an adapter watchdog (silent stream stall,
+# hung tool call, or wall ceiling). The phase runner resumes the captured native
+# session up to a small bounded cap, letting the CLI discard stuck background
+# tasks while preserving completed workspace files. Distinct from resume.py's
+# SESSION_CHANGED_RC (79) and RESUME_STATE_ERROR_RC (80).
+STALL_TIMEOUT_RC = 81
 # Like policy's plain-diagnostic code, this is private to an adapter wrapper.
 # The wrapper may normalize it only after confirming that the native CLI failed.
 PLAIN_TRANSIENT_DIAGNOSTIC_RC = 78

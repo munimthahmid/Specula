@@ -18,7 +18,6 @@ See `../examples/cometbft-bug-report.md` for a complete real-world example.
 ## Bug N: <Title>
 
 - **Scenario**: <scenario name/number>
-- **Severity**: Critical / High / Medium
 - **Invariant violated**: <name> (for a liveness config, the cfg's `PROPERTY`)
 - **Config**: <cfg file>
 - **Counterexample**: <N states, output file in spec/output/>

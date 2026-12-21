@@ -13,7 +13,9 @@ Setup increases the tool timeout from 3 to 30 minutes.
 
 ## Models and accounts
 
-Antigravity CLI also reads `AGY_MODEL` and `AGY_EFFORT`; `agy models` lists the model names.
+Specular's Antigravity CLI adapter also reads `AGY_MODEL`, `AGY_EFFORT`, and `AGY_PROJECT`; `agy models` lists the model names.
+
+Pass `--agy-project=PROJECT_NAME_OR_ID` or set `AGY_PROJECT=PROJECT_NAME_OR_ID` to create conversations in an existing Antigravity project instead of `default-cli-project`.
 
 ## Resource monitoring
 

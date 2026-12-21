@@ -16,7 +16,7 @@ Yes means Specular supports the feature for that agent, No means it does not, an
 | [GitHub Copilot CLI](copilot-cli.md) | `copilot-cli` | Yes | [Yes](copilot-cli.md#sandbox) | Yes | [Opt-in](copilot-cli.md#resource-monitoring) |
 | [Cursor CLI](cursor-cli.md) | `cursor-cli` | [Yes](cursor-cli.md#models-and-accounts) | Yes | [No](cursor-cli.md#resource-monitoring) | [Opt-in](cursor-cli.md#resource-monitoring) |
 | [Kiro CLI](kiro-cli.md) | `kiro-cli` | Yes | [No](kiro-cli.md#sandbox) | [No](kiro-cli.md#resource-monitoring) | [No](kiro-cli.md#resource-monitoring) |
-| [OpenCode](opencode.md) | `opencode` | Yes | [No](opencode.md#sandbox) | Yes | [No](opencode.md#resource-monitoring) |
+| [OpenCode](opencode.md) | `opencode` | Yes | [Yes](opencode.md#sandbox) | Yes | [No](opencode.md#resource-monitoring) |
 | [Pi](pi.md) | `pi` | Yes | [No](pi.md#sandbox) | Yes | [No](pi.md#resource-monitoring) |
 | [Antigravity CLI](agy.md) | `agy` | Yes | Yes | [No](agy.md#resource-monitoring) | Yes |
 
@@ -34,7 +34,7 @@ For the Codex plugin, select `plugin` again to refresh the bundled skills.
 
 ## Models and accounts
 
-Choose the model with `--model`, `SPECULAR_MODEL`, or an agent profile's `model`, and the reasoning effort with `--effort`, `SPECULAR_EFFORT`, or an agent profile's `effort`. Most agents also read their own variables, such as `CODEX_MODEL` and `CODEX_EFFORT`; each agent's page lists them. When several are set, `--model` or the profile's `model` wins, then `SPECULAR_MODEL`, then the agent's own variable; the same order holds for the effort. The names and values are those the agent itself accepts. Without a model or effort, the agent uses its own default.
+Choose the model with `--model`, `SPECULAR_MODEL`, or an agent profile's `model`, and the reasoning effort with `--effort`, `SPECULAR_EFFORT`, or an agent profile's `effort`. Specular's agent adapters also read per-agent environment variables, such as `CODEX_MODEL` and `CODEX_EFFORT`; each agent's page lists them. When several are set, `--model` or the profile's `model` wins, then `SPECULAR_MODEL`, then the adapter's variable; the same order holds for the effort. The names and values are those the agent itself accepts. Without a model or effort, the agent uses its own default.
 
 ```bash
 specular run mysys --agent=codex --model=gpt-6.1-sol --effort=high --artifact=/path/to/repo

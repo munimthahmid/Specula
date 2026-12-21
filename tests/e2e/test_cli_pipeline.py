@@ -23,6 +23,7 @@ import contextlib
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -34,6 +35,7 @@ from pathlib import Path
 
 from specular import phaselib
 
+EMPTY_SEVERITY = (Path(__file__).parents[1] / "fixtures/empty-severity.md").read_text()
 REAL_ROOT = Path(__file__).resolve().parents[2]
 REAL_PKG = REAL_ROOT / "src" / "specular"
 REAL_LAUNCH = REAL_ROOT / "scripts" / "launch"
@@ -243,7 +245,23 @@ class CliE2E(unittest.TestCase):
         ):
             self.assertIn(launcher, proc.stdout)
 
-    def _ci_init_adapter(self, root: Path, *, interrupt_validation: bool = False) -> Path:
+    def _ci_init_adapter(
+        self, root: Path, *, interrupt_validation: bool = False, findings: tuple[tuple[str, str], ...] = ()
+    ) -> Path:
+        reproduced = sum(status == "REPRODUCED" for _, status in findings)
+        severity = (
+            EMPTY_SEVERITY.replace("Total entries: 0", f"Total entries: {len(findings)}")
+            .replace("Reproduced bugs: 0", f"Reproduced bugs: {reproduced}")
+            .replace("Severity-bearing findings: 0", f"Severity-bearing findings: {len(findings) - reproduced}")
+            .replace("High: 0", f"High: {len(findings)}")
+        )
+        summary = f"{len(findings)} fixture findings.\n\n## Findings\n\n"
+        for number, (fid, status) in enumerate(findings, 1):
+            severity += f"| {number} | {fid} | {status} | High | A delayed reply caused a wrong result. |\n"
+            summary += f"- **{fid}: Fixture** — Status: {status}. Fixture evidence only.\n"
+        summary += (
+            "- Other dispositions: 0.\n\n## Validation limits\n\nFixture only; no semantic validation was performed.\n"
+        )
         adapter = root / "scripts/launch/adapters/fake.sh"
         adapter.write_text(
             "#!/bin/sh\nset -eu\n"
@@ -295,8 +313,8 @@ class CliE2E(unittest.TestCase):
             '    printf \'{"generated_by":"consolidate","findings":[]}\\n\' > "$SPECULAR_WORK_DIR/spec/candidates.json"\n'
             "    ;;\n"
             "  bug_classification)\n"
-            '    printf "# Severity Classification\\n\\n## Summary\\n\\n## Per-entry classification\\n" > "$SPECULAR_WORK_DIR/bug-severity.md"\n'
-            '    printf "No impact-bearing findings were recorded.\\n\\n## Findings\\n\\n- Other dispositions: 0.\\n\\n## Validation limits\\n\\nFixture only; no semantic validation was performed.\\n" > "$SPECULAR_WORK_DIR/.summary-findings.md"\n'
+            f'    printf %s {shlex.quote(severity)} > "$SPECULAR_WORK_DIR/bug-severity.md"\n'
+            f'    printf %s {shlex.quote(summary)} > "$SPECULAR_WORK_DIR/.summary-findings.md"\n'
             '    if [ -n "${SPECULAR_BYOM_PATH-}" ] && [ ! -f "$0.omit-byom-report" ]; then\n'
             '      printf "# BYOM Modification Report\\nSupplied assets copied; missing fixture assets added. No semantic verification performed.\\n" > "$SPECULAR_WORK_DIR/byom-modification-report.md"\n'
             "    fi\n"
@@ -488,8 +506,7 @@ class CliE2E(unittest.TestCase):
             '> "$SPECULAR_WORK_DIR/spec/candidates.json"\n'
             "    ;;\n"
             "  bug_classification)\n"
-            '    printf "# Severity Classification\\n\\n## Summary\\n\\n## Per-entry classification\\n" '
-            '> "$SPECULAR_WORK_DIR/bug-severity.md"\n'
+            f'    printf %s {shlex.quote(EMPTY_SEVERITY)} > "$SPECULAR_WORK_DIR/bug-severity.md"\n'
             '    printf "No impact-bearing findings were recorded.\\n\\n## Findings\\n\\n- Other dispositions: 0.\\n\\n## Validation limits\\n\\nNo finding-specific validation limits were recorded.\\n" '
             '> "$SPECULAR_WORK_DIR/.summary-findings.md"\n'
             '    printf "# BYOM Modification Report\\n\\nThe supplied model was reused.\\n" '
@@ -624,8 +641,7 @@ echo '{"installed": []}'
             '> "$SPECULAR_WORK_DIR/spec/candidates.json"\n'
             "    ;;\n"
             "  bug_classification)\n"
-            '    printf "# Severity Classification\\n\\n## Summary\\n\\n## Per-entry classification\\n" '
-            '> "$SPECULAR_WORK_DIR/bug-severity.md"\n'
+            f'    printf %s {shlex.quote(EMPTY_SEVERITY)} > "$SPECULAR_WORK_DIR/bug-severity.md"\n'
             '    printf "No impact-bearing findings were recorded.\\n\\n## Findings\\n\\n- Other dispositions: 0.\\n\\n## Validation limits\\n\\nNo finding-specific validation limits were recorded.\\n" '
             '> "$SPECULAR_WORK_DIR/.summary-findings.md"\n'
             "    ;;\n"
@@ -1081,6 +1097,29 @@ echo '{"installed": []}'
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertTrue((work / ".specular-output" / "pipeline.log").is_file(), "legacy layout not written")
         self.assertFalse((root / "runs").exists(), "--no-isolate must not mint a run dir")
+
+    def test_no_isolate_skipping_confirmation_and_classification_preserves_reports(self) -> None:
+        root = self.specroot(case_dirs=())
+        work = self.workdir()
+        output = work / ".specular-output"
+        output.mkdir()
+        reports = {
+            "confirmed-bugs.md": "| Entry | Finding | Status | Counts as final bug? |\n|---|---|---|---|\n\n",
+            "bug-severity.md": EMPTY_SEVERITY,
+            ".summary-findings.md": "Earlier result.\n\n## Findings\n\n- Other dispositions: 0.\n\n## Validation limits\n\nNone.\n",
+        }
+        for name, content in reports.items():
+            (output / name).write_text(content)
+
+        proc = self.run_cli(root, ["run", "--no-isolate", *ALL_PHASE_SKIPS, "nocase"], cwd=work)
+
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        for name, content in reports.items():
+            self.assertEqual((output / name).read_bytes(), content.encode())
+        self.assertIn("**Phase 4b (Bug Classification)**: SKIPPED", (output / "pipeline-summary.md").read_text())
+        summary = (output / "summary.md").read_text()
+        self.assertNotIn("Earlier result.", summary)
+        self.assertIn("[Previous severity report](bug-severity.md)", summary)
 
     def test_no_isolate_single_target_uses_one_detailed_index(self) -> None:
         root = self.specroot(case_dirs=())

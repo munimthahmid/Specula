@@ -5,24 +5,27 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import queue
 import shutil
 import signal
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from types import FrameType
-from typing import Any
+from typing import IO, Any
 
 from .event_stream import StreamStatus, stream_events
 from .policy import POLICY_BLOCKED_RC
 from .resume import SESSION_CHANGED_RC, SessionChangedError, capture_session_id
 from .run_lock import inherited_run_lock_fds
 from .text import failure_reason, summary
-from .transient import AUTH_REFRESH_FAILURE_RC, TRANSIENT_FAILURE_RC
+from .transient import AUTH_REFRESH_FAILURE_RC, STALL_TIMEOUT_RC, TRANSIENT_FAILURE_RC
 from .usage import UsageTotals, augment_opencode_usage, augment_pi_usage, opencode_subagent_steps
 
 RATE_LIMIT_RC = 75  # EX_TEMPFAIL; this is the scheduler contract in specular.quota.
@@ -56,6 +59,7 @@ class AdapterOptions:
     # Absolute path from --system-prompt-file; each adapter maps it to its
     # CLI's own system-prompt mechanism.
     system_prompt_file: Path | None = None
+    agy_project: str = ""
 
     def cleanup(self) -> None:
         if self.temporary_prompt:
@@ -69,6 +73,7 @@ def parse_options(
     adapter_name: str,
     model_env: str,
     effort_env: str,
+    agy_project_env: str | None = None,
 ) -> AdapterOptions:
     """Parse the common Specular adapter options without reading prompt files."""
     prompt: str | None = None
@@ -76,6 +81,7 @@ def parse_options(
     log_file: str | None = None
     model: str | None = None
     effort: str | None = None
+    agy_project: str | None = None
     resume_state: str | None = None
     system_prompt_file: str | None = None
 
@@ -90,6 +96,8 @@ def parse_options(
             model = arg.removeprefix("--model=")
         elif arg.startswith("--effort="):
             effort = arg.removeprefix("--effort=")
+        elif arg.startswith("--agy-project="):
+            agy_project = arg.removeprefix("--agy-project=")
         elif arg.startswith("--resume-state="):
             resume_state = arg.removeprefix("--resume-state=")
         elif arg.startswith("--system-prompt-file="):
@@ -105,6 +113,11 @@ def parse_options(
         resolved_effort = ""
     os.environ.pop(model_env, None)
     os.environ.pop(effort_env, None)
+    if agy_project_env is not None:
+        resolved_agy_project = os.environ.get(agy_project_env, "") if agy_project is None else agy_project
+        os.environ.pop(agy_project_env, None)
+    else:
+        resolved_agy_project = ""
 
     if prompt and prompt_file:
         raise AdapterArgumentError(adapter_name, "--prompt and --prompt-file are mutually exclusive")
@@ -151,6 +164,7 @@ def parse_options(
         # symlink state file is rejected rather than silently following it.
         resume_state=Path(resume_state) if resume_state is not None else None,
         system_prompt_file=system_prompt_path,
+        agy_project=resolved_agy_project,
     )
 
 
@@ -222,17 +236,269 @@ def _opencode_database_path(env: Mapping[str, str]) -> Path | None:
     return None
 
 
+@dataclass(frozen=True)
+class WatchdogConfig:
+    """Optional stream/process-group watchdog for CLIs that can hang in headless mode."""
+
+    # Seconds after a terminal result event before killing a lingering process group.
+    post_result_grace_s: float = 20.0
+    # Seconds after stdout EOF (or leader exit with leaked pipe) before killing stragglers.
+    eof_exit_grace_s: float = 5.0
+    # Seconds of zero progress (stream + activity_probe) before killing as hung_idle (0 disables).
+    idle_timeout_s: float = 0.0
+    # Seconds a single tool call may stay ACTIVE with no recent progress before hung_tool (0 disables).
+    tool_timeout_s: float = 0.0
+    # Hard wall-clock ceiling in seconds regardless of chatter (0 disables).
+    wall_timeout_s: float = 0.0
+    # Watchdog poll interval while stdout is quiet.
+    poll_interval_s: float = 0.5
+    # Grace period between SIGTERM and SIGKILL when terminating a process group.
+    kill_grace_s: float = 2.0
+    # Minimum interval between external activity_probe calls while stdout is quiet.
+    probe_interval_s: float = 5.0
+    # Optional progress probe: given current session_id, returns (token, pause_timers).
+    # A changing token resets the progress clock; pause_timers=True suspends stall clocks
+    # while an external managed task (e.g. TLC) is actively running.
+    activity_probe: Callable[[str | None], tuple[object, bool]] | None = None
+    # Optional parsed-record hooks invoked on the main thread from stream_events.
+    is_terminal: Callable[[object], bool] | None = None
+    tool_event: Callable[[object], tuple[object, str, bool] | None] | None = None
+    session_id_of: Callable[[object], str | None] | None = None
+
+
+_UNSET = object()
+_POLL_TIMEOUT = object()
+
+
+def _process_group_id(process: subprocess.Popen[bytes]) -> int | None:
+    if os.name != "posix":
+        return None
+    try:
+        return os.getpgid(process.pid)
+    except OSError:
+        return process.pid
+
+
+def _kill_process_group(
+    process: subprocess.Popen[bytes],
+    pgid: int | None,
+    *,
+    sig: int = signal.SIGTERM,
+    grace_s: float = 2.0,
+) -> None:
+    """Stop the child and every descendant in its POSIX process group.
+
+    Sends ``sig`` to the group, waits up to ``grace_s`` for the leader to exit,
+    then unconditionally sends ``SIGKILL`` to the group so orphaned grandchildren
+    (e.g. language servers or PTY-backed daemons holding stdout/stderr pipes)
+    cannot survive even when the leader already exited.
+    """
+    if os.name == "posix" and pgid is not None:
+        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+            os.killpg(pgid, sig)
+    elif process.poll() is None:
+        with contextlib.suppress(OSError, ProcessLookupError):
+            process.send_signal(sig)
+
+    if grace_s > 0 and process.poll() is None:
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            process.wait(timeout=grace_s)
+
+    if os.name == "posix" and pgid is not None:
+        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+            os.killpg(pgid, signal.SIGKILL)
+    elif process.poll() is None:
+        with contextlib.suppress(OSError, ProcessLookupError):
+            process.kill()
+
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        process.wait(timeout=2.0)
+
+
+class _MonitoredStdout:
+    """Non-blocking daemon-thread pipe reader with multi-signal hang detection."""
+
+    def __init__(
+        self,
+        pipe: IO[bytes],
+        process: subprocess.Popen[bytes],
+        watchdog: WatchdogConfig,
+    ) -> None:
+        self._pipe = pipe
+        self._process = process
+        self._watchdog = watchdog
+        self._queue: queue.Queue[bytes | None] = queue.Queue()
+        self._started_at = time.monotonic()
+        self._last_event_at = self._started_at
+        self._last_fs_at = self._started_at
+        self._last_probe_at = self._started_at
+        self._last_probe_token: object = _UNSET
+        self._terminal_seen_at: float | None = None
+        self._child_exited_at: float | None = None
+        self._active_tools: dict[object, tuple[str, float]] = {}
+        self.session_id: str | None = None
+        self.eof_seen = False
+        self.post_result_killed = False
+        self.pipe_leaked_after_exit = False
+        self.hang_reason: str | None = None
+        self.hang_detail = ""
+        self._thread = threading.Thread(target=self._reader_loop, name="specular-json-cli-reader", daemon=True)
+        self._thread.start()
+
+    def _reader_loop(self) -> None:
+        fd: int | None
+        try:
+            fd = self._pipe.fileno()
+        except (AttributeError, OSError, ValueError):
+            fd = None
+        read_fallback: Callable[[int], bytes] | None = None
+        if fd is None:
+            candidate = getattr(self._pipe, "read1", None)
+            read_fallback = candidate if callable(candidate) else self._pipe.read
+        try:
+            while True:
+                chunk = os.read(fd, 1 << 16) if fd is not None else read_fallback(1 << 16)  # type: ignore[misc]
+                if not chunk:
+                    break
+                self._queue.put(chunk)
+        except (OSError, ValueError):
+            pass
+        finally:
+            self._queue.put(None)
+
+    def observe_record(self, record: object) -> None:
+        now = time.monotonic()
+        if self._watchdog.session_id_of is not None:
+            sid = self._watchdog.session_id_of(record)
+            if sid:
+                self.session_id = sid
+        if self._watchdog.is_terminal is not None and self._watchdog.is_terminal(record):
+            if self._terminal_seen_at is None:
+                self._terminal_seen_at = now
+            self._active_tools.clear()
+        if self._watchdog.tool_event is not None:
+            event = self._watchdog.tool_event(record)
+            if event is not None:
+                key, name, active = event
+                if active:
+                    # A new active tool after a terminal event (e.g. a Stop hook
+                    # continuing the turn) means the invocation is still working.
+                    self._terminal_seen_at = None
+                    self._active_tools.setdefault(key, (name, now))
+                else:
+                    self._active_tools.pop(key, None)
+
+    def join_reader(self, timeout: float = 1.0) -> None:
+        self._thread.join(timeout=timeout)
+
+    def _poll_activity_probe(self, now: float) -> None:
+        probe = self._watchdog.activity_probe
+        if probe is None:
+            return
+        if self._last_probe_token is not _UNSET and now - self._last_probe_at < self._watchdog.probe_interval_s:
+            return
+        self._last_probe_at = now
+        try:
+            token, pause_timers = probe(self.session_id)
+        except Exception:
+            return
+        if self._last_probe_token is _UNSET:
+            self._last_probe_token = token
+        elif token != self._last_probe_token:
+            self._last_probe_token = token
+            self._last_fs_at = now
+        if pause_timers:
+            self._last_fs_at = now
+
+    def read1(self, _size: int = 1 << 16) -> bytes:
+        poll = max(0.05, self._watchdog.poll_interval_s)
+        while True:
+            try:
+                item: bytes | None | object = self._queue.get(timeout=poll)
+            except queue.Empty:
+                item = _POLL_TIMEOUT
+            now = time.monotonic()
+            if item is None:
+                self.eof_seen = True
+                return b""
+            if isinstance(item, bytes):
+                self._last_event_at = now
+                return item
+
+            # 1. Post-result teardown grace: once the terminal result event has
+            # arrived, bound how long a hanging shutdown or leaked grandchild
+            # pipe can delay exit.
+            if self._terminal_seen_at is not None and self._watchdog.post_result_grace_s > 0:
+                if now - self._terminal_seen_at >= self._watchdog.post_result_grace_s:
+                    self.post_result_killed = True
+                    return b""
+                if self._process.poll() is not None:
+                    if self._child_exited_at is None:
+                        self._child_exited_at = now
+                    if now - self._child_exited_at >= min(2.0, self._watchdog.post_result_grace_s):
+                        self.post_result_killed = True
+                        return b""
+                continue
+
+            # 2. Child already exited without closing stdout (orphaned grandchild
+            # inherited the pipe write end).
+            if self._watchdog.eof_exit_grace_s > 0 and self._process.poll() is not None:
+                if self._child_exited_at is None:
+                    self._child_exited_at = now
+                if now - self._child_exited_at >= self._watchdog.eof_exit_grace_s:
+                    self.pipe_leaked_after_exit = True
+                    return b""
+                continue
+
+            # 3. Multi-signal progress check (stream + workspace/transcript/TLC probe).
+            self._poll_activity_probe(now)
+            last_progress = max(self._last_event_at, self._last_fs_at)
+
+            # 4. Hard wall-clock ceiling (optional).
+            if self._watchdog.wall_timeout_s > 0 and now - self._started_at >= self._watchdog.wall_timeout_s:
+                self.hang_reason = "hung_wall"
+                self.hang_detail = f"exceeded wall timeout of {self._watchdog.wall_timeout_s:g}s"
+                return b""
+
+            # 5. Hung active tool call: a tool stayed ACTIVE past tool_timeout_s
+            # with no stream/filesystem progress for idle_timeout_s.
+            if self._active_tools and self._watchdog.tool_timeout_s > 0:
+                oldest_name, oldest_start = min(self._active_tools.values(), key=lambda entry: entry[1])
+                idle_bar = (
+                    self._watchdog.idle_timeout_s
+                    if self._watchdog.idle_timeout_s > 0
+                    else self._watchdog.tool_timeout_s
+                )
+                if now - oldest_start >= self._watchdog.tool_timeout_s and now - last_progress >= idle_bar:
+                    self.hang_reason = "hung_tool"
+                    self.hang_detail = (
+                        f"tool '{oldest_name}' stayed ACTIVE for {now - oldest_start:.0f}s "
+                        f"with no progress for {now - last_progress:.0f}s"
+                    )
+                    return b""
+                continue
+
+            # 6. Mid-turn silent stream stall (no active tool, or tool_timeout_s disabled).
+            if self._watchdog.idle_timeout_s > 0 and now - last_progress >= self._watchdog.idle_timeout_s:
+                self.hang_reason = "hung_idle"
+                detail = f"no stream or workspace progress for {now - last_progress:.0f}s"
+                if self._active_tools:
+                    oldest_name, oldest_start = min(self._active_tools.values(), key=lambda entry: entry[1])
+                    detail += f" (active tool '{oldest_name}' for {now - oldest_start:.0f}s)"
+                self.hang_detail = detail
+                return b""
+
+
 @contextlib.contextmanager
 def _cleanup_on_signal(
-    process_ref: Callable[[], subprocess.Popen[bytes] | None],
+    process_ref: Callable[[], tuple[subprocess.Popen[bytes] | None, int | None]],
 ) -> Iterator[None]:
-    """Turn termination signals into an unwinding exit and stop the native CLI."""
+    """Turn termination signals into an unwinding exit and stop the native CLI tree."""
 
     def _cancel(signum: int, _frame: FrameType | None) -> None:
-        process = process_ref()
-        if process is not None and process.poll() is None:
-            with contextlib.suppress(OSError, ProcessLookupError):
-                process.send_signal(signum)
+        process, pgid = process_ref()
+        if process is not None:
+            _kill_process_group(process, pgid, sig=signum, grace_s=1.0)
         raise SystemExit(128 + signum)
 
     installed: list[tuple[int, Callable[[int, FrameType | None], Any] | int | None]] = []
@@ -257,6 +523,8 @@ def run_json_cli(
     options: AdapterOptions,
     child_env: dict[str, str] | None = None,
     resumed_session_id: str | None = None,
+    *,
+    watchdog: WatchdogConfig | None = None,
 ) -> int:
     """Run a JSONL CLI and persist its raw, readable, and usage sidecars."""
     inherited_env = dict(child_env if child_env is not None else os.environ)
@@ -267,7 +535,8 @@ def run_json_cli(
     activity_path: Path | None = None
     temporary_activity = False
     process: subprocess.Popen[bytes] | None = None
-    with _cleanup_on_signal(lambda: process):
+    pgid: int | None = None
+    with _cleanup_on_signal(lambda: (process, pgid)):
         try:
             if adapter_name == "pi":
                 try:
@@ -313,15 +582,19 @@ def run_json_cli(
 
             try:
                 prompt_stream = options.prompt_path.open("rb")
+                isolate_group = os.name == "posix" and watchdog is not None
                 try:
                     process = subprocess.Popen(
                         command,
                         stdin=prompt_stream,
                         stdout=subprocess.PIPE,
                         stderr=subprocess.STDOUT,
+                        bufsize=0,
                         env=effective_env,
+                        start_new_session=isolate_group,
                         pass_fds=inherited_run_lock_fds(effective_env),
                     )
+                    pgid = _process_group_id(process) if isolate_group else None
                 finally:
                     prompt_stream.close()
             except OSError as exc:
@@ -330,6 +603,11 @@ def run_json_cli(
 
             status: StreamStatus | None = None
             stream_failed = False
+            monitor: _MonitoredStdout | None = None
+            post_result_killed = False
+            eof_exit_killed = False
+            hang_reason: str | None = None
+            hang_detail = ""
             try:
                 if process.stdout is None:
                     raise OSError("child stdout pipe unavailable")
@@ -349,25 +627,62 @@ def run_json_cli(
                         except SessionChangedError:
                             # Work in the other session can never be accepted for
                             # this turn: stop the CLI now and keep draining it.
-                            process.terminate()
+                            if os.name == "posix" and pgid is not None:
+                                with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                                    os.killpg(pgid, signal.SIGTERM)
+                            else:
+                                process.terminate()
                             raise
 
                     session_capture = explicit_capture
+                source: Any = process.stdout
+                record_observer: Callable[[object], None] | None = None
+                if watchdog is not None:
+                    monitor = _MonitoredStdout(process.stdout, process, watchdog)
+                    source = monitor
+                    record_observer = monitor.observe_record
                 status = stream_events(
                     adapter_name,
                     activity_path,
                     options.log_path,
-                    process.stdout,
+                    source,
                     session_capture=session_capture,
+                    record_observer=record_observer,
                 )
             except OSError as exc:
                 stream_failed = True
                 print(f"{adapter_name} adapter: event stream failed: {summary(str(exc), None)}", file=sys.stderr)
-            finally:
+            except BaseException:
+                _kill_process_group(process, pgid, grace_s=1.0)
+                if monitor is not None:
+                    monitor.join_reader(timeout=1.0)
                 if process.stdout is not None:
                     with contextlib.suppress(OSError):
                         process.stdout.close()
-                native_status = process.wait()
+                raise
+            finally:
+                if monitor is not None:
+                    hang_reason = monitor.hang_reason
+                    hang_detail = monitor.hang_detail
+                    post_result_killed = monitor.post_result_killed
+                    if hang_reason is not None or post_result_killed or monitor.pipe_leaked_after_exit:
+                        assert watchdog is not None
+                        grace = 0.5 if monitor.pipe_leaked_after_exit and hang_reason is None else watchdog.kill_grace_s
+                        _kill_process_group(process, pgid, grace_s=grace)
+                    elif process.poll() is None and watchdog is not None and watchdog.eof_exit_grace_s > 0:
+                        try:
+                            process.wait(timeout=watchdog.eof_exit_grace_s)
+                        except subprocess.TimeoutExpired:
+                            eof_exit_killed = True
+                            _kill_process_group(process, pgid, grace_s=watchdog.kill_grace_s)
+                    monitor.join_reader(timeout=1.0)
+                if process.stdout is not None:
+                    with contextlib.suppress(OSError):
+                        process.stdout.close()
+                if process.poll() is None:
+                    native_status = process.wait()
+                else:
+                    native_status = process.returncode if process.returncode is not None else 0
 
             usage = status.usage if status is not None else _empty_usage(adapter_name)
             if status is not None:
@@ -382,6 +697,17 @@ def run_json_cli(
                 return SESSION_CHANGED_RC
             if status is not None and not status.resume_ok:
                 return 1
+            if hang_reason is not None:
+                session_note = f" [session {status.session_id}]" if status is not None and status.session_id else ""
+                print(
+                    f"{adapter_name} adapter: {hang_reason}: {hang_detail}{session_note}; terminated process group",
+                    file=sys.stderr,
+                )
+                return STALL_TIMEOUT_RC
+            if (post_result_killed or eof_exit_killed) and status is not None and status.successful_terminal:
+                # Teardown hung after a successful terminal result event; preserve the
+                # completed turn rather than failing it on our cleanup signal.
+                native_status = 0
             if native_status == RATE_LIMIT_RC:
                 return RATE_LIMIT_RC
             if status is not None and status.rate_limit_error is not None:
@@ -424,11 +750,13 @@ def run_json_cli(
                 reason = _failure_reason(status, options.log_path)
                 if reason:
                     print(f"{adapter_name} adapter: CLI exited with status {native_status}: {reason}", file=sys.stderr)
-                # 74 is Specular's normalized transient contract, not a native
-                # CLI passthrough. An unrelated EX_IOERR must not trigger twenty
-                # session resumes without a classified provider diagnostic, nor
-                # a native 72 the credential-refresh resumes.
-                return 1 if native_status in (TRANSIENT_FAILURE_RC, AUTH_REFRESH_FAILURE_RC) else native_status
+                # 74/72/81 are Specular's normalized retry contracts, never native
+                # CLI passthroughs.
+                return (
+                    1
+                    if native_status in (TRANSIENT_FAILURE_RC, AUTH_REFRESH_FAILURE_RC, STALL_TIMEOUT_RC)
+                    else native_status
+                )
             if stream_failed or status is None or not status.log_ok or not usage_ok:
                 return 1
             failure = status.structured_error or status.terminal_error

@@ -46,9 +46,10 @@ from specular.adapters.utils.policy import POLICY_BLOCKED_RC
 from specular.adapters.utils.sandbox import warn_unsupported as warn_unsandboxed_agents
 from specular.adapters.utils.switches import exit_on_invalid as exit_on_invalid_switches
 from specular.adapters.utils.switches import on as switch_on
-from specular.adapters.utils.transient import AUTH_REFRESH_FAILURE_RC, TRANSIENT_FAILURE_RC
+from specular.adapters.utils.transient import AUTH_REFRESH_FAILURE_RC, STALL_TIMEOUT_RC, TRANSIENT_FAILURE_RC
 from specular.agent_config import codex_profile_name_error
 from specular.context_control import CONFIRMATION_YIELD_RC, CONTEXT_CONTROL_PHASES
+from specular.finding_reports import clear_classification, severity_report_issue, without_severity_fields
 from specular.notes import notes_section
 from specular.output_index import BYOM_REPORT_FILENAME, PIPELINE_LOG_ENV, is_safe_target_name, write_target_index
 from specular.policy_recovery import Ladder, Step
@@ -58,6 +59,8 @@ from specular.resource_summary import (
     RESOURCE_PHASE_ENV,
     RESOURCE_ROOT_ENV,
     ResourceInvocationRecorder,
+    _atomic_write,
+    _read_safe_file,
     findings_fragment_issue,
     invalidate_summary,
     publish_findings_summary,
@@ -93,6 +96,10 @@ DEFAULT_TRANSIENT_RESUMES = 20
 # A credential-refresh race clears on the next attempt; a dead login does not,
 # so it must fail in bounded time instead of using the full transient budget.
 AUTH_REFRESH_RESUMES = 2
+# A hung CLI invocation is restarted in the same native session so stuck
+# background tasks are dropped while preserving workspace files. Keep the cap
+# small so a genuinely broken job fails fast instead of looping 20 times.
+STALL_TIMEOUT_RESUMES = 3
 TRANSIENT_RESUME_BACKOFF_MAX_SECONDS = 60.0
 BYOM_PATH_ENV = "SPECULAR_BYOM_PATH"
 
@@ -221,6 +228,8 @@ The previous invocation was interrupted because the provider blocked a response 
 """
 
 _SESSION_RESUME_PROMPT = """Continue the current Specular task from this exact session. The previous invocation was interrupted by a temporary provider, capacity, or transport failure. Preserve completed work, inspect the current workspace, and finish every remaining deliverable. Do not restart completed analysis."""
+
+_STALL_SESSION_RESUME_PROMPT = """Continue the current Specular task from this exact session. The previous invocation stalled with no progress and was restarted, which stopped any hung background tasks. Preserve valid files already written in the workspace, check any command output already captured, and finish every remaining deliverable without restarting completed work. If a build or test command hung waiting on terminal stdin or a background daemon (such as Gradle), rerun it non-interactively with `< /dev/null`, `--no-daemon`/`--console=plain` where applicable, and `timeout -k 10s <duration> ...`. Stop or cancel any lingering background tasks before emitting your final response."""
 
 _MANUAL_SESSION_RESUME_PROMPT = """Continue the current Specular task from this exact session. The previous run ended before this work was accepted. Inspect the latest failure for this task in the pipeline log (`$SPECULAR_PIPELINE_LOG` when set) and any relevant `error.txt`. If artifact validation failed, fix the reported issues and recheck the required deliverables before submitting again; do not merely repeat the previous response. Preserve completed work, inspect the current workspace, and finish every remaining deliverable. Do not restart completed analysis."""
 
@@ -417,19 +426,30 @@ def _transient_resume_delay(attempt: int) -> float:
 def _transient_resume_limit(rc: int, transient_resumes: int) -> int | None:
     """Session-resume budget for a retryable adapter status, else None.
 
-    Both statuses resume the exact session and share one transient cursor. A
-    credential-refresh failure is retried only while that cursor is below its
-    small cap, so a turn never spends more than the cap on a dead login.
+    Retryable statuses resume the exact session and share one transient cursor.
+    Credential-refresh failures and stalled invocations are capped tightly so a
+    dead login or persistently wedged job fails in bounded time instead of
+    consuming the full transient budget.
     """
     if rc == TRANSIENT_FAILURE_RC:
         return transient_resumes
     if rc == AUTH_REFRESH_FAILURE_RC:
         return min(transient_resumes, AUTH_REFRESH_RESUMES)
+    if rc == STALL_TIMEOUT_RC:
+        return min(transient_resumes, STALL_TIMEOUT_RESUMES)
     return None
 
 
 def _transient_failure_label(rc: int) -> str:
-    return "credential refresh failure" if rc == AUTH_REFRESH_FAILURE_RC else "temporary provider failure"
+    if rc == AUTH_REFRESH_FAILURE_RC:
+        return "credential refresh failure"
+    if rc == STALL_TIMEOUT_RC:
+        return "stalled agent invocation"
+    return "temporary provider failure"
+
+
+def _transient_retry_reason(rc: int) -> str:
+    return "stall" if rc == STALL_TIMEOUT_RC else "transient"
 
 
 def _retry_prompt(original: str, reason: str, *, resumable: bool, manual_extra: str = "") -> str:
@@ -473,6 +493,8 @@ def _select_retry_prompt(original: str, reason: str, *, resumable: bool, manual_
         return _POLICY_SESSION_RESUME_PROMPT
     if reason == "manual":
         return _MANUAL_SESSION_RESUME_PROMPT + manual_extra
+    if reason == "stall":
+        return _STALL_SESSION_RESUME_PROMPT
     if reason in {"rate_limit", "transient"}:
         return _SESSION_RESUME_PROMPT
     return original
@@ -819,6 +841,7 @@ class Phase:
     _model: str | None = None
     _effort: str | None = None
     _codex_profile: str | None = None  # Codex --profile name; codex adapter only
+    _agy_project: str | None = None  # Antigravity --project name/ID; agy adapter only
     _policy_retries = DEFAULT_POLICY_RETRIES
     _transient_resumes = DEFAULT_TRANSIENT_RESUMES
     _rate_limit_agent = "claude-code"
@@ -1177,6 +1200,7 @@ class Phase:
         model: str | None = None
         effort: str | None = None
         codex_profile: str | None = None
+        agy_project: str | None = None
         artifact = ""
         artifact_provided = False
         targets: list[str] = []
@@ -1228,6 +1252,8 @@ class Phase:
                 effort = arg[len("--effort=") :]
             elif arg.startswith("--codex-profile="):
                 codex_profile = arg[len("--codex-profile=") :]
+            elif arg.startswith("--agy-project="):
+                agy_project = arg[len("--agy-project=") :]
             elif arg.startswith("--artifact="):
                 if not self.accepts_artifact:
                     print(self.artifact_rejection_message or f"Unknown option: {arg}")
@@ -1271,6 +1297,7 @@ class Phase:
         self._model = model if model is not None else (os.environ.get("SPECULAR_MODEL") or None)
         self._effort = effort if effort is not None else (os.environ.get("SPECULAR_EFFORT") or None)
         self._codex_profile = codex_profile
+        self._agy_project = agy_project
         self._policy_retries = policy_retries
         self._transient_resumes = transient_resumes
         self._policy_ladders: dict[str, Ladder] = {}
@@ -1575,7 +1602,7 @@ class Phase:
                                         policy_attempt=completed_agent.policy_attempt,
                                         transient_attempt=next_transient_attempt,
                                         invocation_attempt=completed_agent.invocation_attempt + 1,
-                                        retry_reason="transient",
+                                        retry_reason=_transient_retry_reason(rc),
                                         ready_at=time.monotonic() + delay,
                                     ),
                                 )
@@ -2004,7 +2031,7 @@ class Phase:
         files["prompt"].write_text(prepared.prompt)
         print(f"[{_ts()}] Launching agent: {name}")
         if dry_run:
-            tuning = _model_effort_argv(adapter, self._model, self._effort, self._codex_profile)
+            tuning = _model_effort_argv(adapter, self._model, self._effort, self._codex_profile, self._agy_project)
             tuning_text = (" " + " ".join(tuning)) if tuning else ""
             print(
                 f"  [DRY RUN] {adapter} {self.dry_prompt_flag}=<prompt> "
@@ -2082,7 +2109,7 @@ class Phase:
                 f"--prompt-file={files['prompt']}",
                 f"--max-turns={max_turns}",
                 f"--claude-alias={claude_alias}",
-                *_model_effort_argv(adapter, self._model, self._effort, self._codex_profile),
+                *_model_effort_argv(adapter, self._model, self._effort, self._codex_profile, self._agy_project),
                 f"--log={files['log']}",
                 f"--resume-state={resume_state}",
                 *system_prompt_args,
@@ -2148,6 +2175,7 @@ def _model_effort_argv(
     model: str | None,
     effort: str | None,
     codex_profile: str | None = None,
+    agy_project: str | None = None,
 ) -> list[str]:
     """Build adapter tuning flags without collapsing "unset" and "empty".
 
@@ -2157,7 +2185,8 @@ def _model_effort_argv(
     their own environment/config defaults.  An explicit empty value is always
     forwarded so the adapter can clear its environment fallback and return to
     the underlying CLI's configured default.  A Codex profile is forwarded only
-    when one was selected.
+    when one was selected; an Antigravity project is forwarded only to the
+    Antigravity CLI adapter.
     """
     argv: list[str] = []
     if model is not None:
@@ -2168,6 +2197,8 @@ def _model_effort_argv(
         argv.append("--effort=max")
     if codex_profile is not None:
         argv.append(f"--codex-profile={codex_profile}")
+    if agy_project is not None and adapter.stem == "agy":
+        argv.append(f"--agy-project={agy_project}")
     return argv
 
 
@@ -2218,6 +2249,7 @@ def run_agent_blocking(
     model: str | None = None,
     effort: str | None = None,
     codex_profile: str | None = None,
+    agy_project: str | None = None,
     policy_retries: int = DEFAULT_POLICY_RETRIES,
     transient_resumes: int = DEFAULT_TRANSIENT_RESUMES,
     policy_state: PolicyRetryState | None = None,
@@ -2331,7 +2363,7 @@ def run_agent_blocking(
         f"--prompt-file={prompt_file}",
         f"--max-turns={max_turns}",
         f"--claude-alias={claude_alias}",
-        *_model_effort_argv(adapter, model, effort, codex_profile),
+        *_model_effort_argv(adapter, model, effort, codex_profile, agy_project),
         f"--log={log_file}",
         f"--resume-state={resume_state}",
         *_system_prompt_argv(prompt_file),
@@ -2527,7 +2559,7 @@ def run_agent_blocking(
                 transient_limit = _transient_resume_limit(rc, transient_resumes)
                 if transient_limit is not None and state.transient_attempt < transient_limit:
                     state.transient_attempt += 1
-                    state.retry_reason = "transient"
+                    state.retry_reason = _transient_retry_reason(rc)
                     persist_cursor()
                     delay = _transient_resume_delay(state.transient_attempt)
                     mode = "resuming the exact session" if resume_state.is_file() else "retrying the original request"
@@ -2597,6 +2629,7 @@ Options:
   --model=NAME        Model forwarded to the selected adapter
   --effort=LEVEL      Reasoning effort forwarded to the selected adapter
   --codex-profile=NAME  Codex config profile ($CODEX_HOME/NAME.config.toml; codex only)
+  --agy-project=NAME  Antigravity CLI project name or ID (default: AGY_PROJECT; agy only)
   --artifact=PATH     Source code path (default: $PWD for single target,
                       $PWD/<name>/artifact/<repo>/ for batch)
 
@@ -2720,6 +2753,7 @@ Options:
   --model=NAME        Model forwarded to the selected adapter
   --effort=LEVEL      Reasoning effort forwarded to the selected adapter
   --codex-profile=NAME  Codex config profile ($CODEX_HOME/NAME.config.toml; codex only)
+  --agy-project=NAME  Antigravity CLI project name or ID (default: AGY_PROJECT; agy only)
   --artifact=PATH     Explicit path to the artifact repo (bypasses auto-detection)
 
 Prerequisites:
@@ -2877,6 +2911,7 @@ Options:
   --model=NAME        Model forwarded to the selected adapter
   --effort=LEVEL      Reasoning effort forwarded to the selected adapter
   --codex-profile=NAME  Codex config profile ($CODEX_HOME/NAME.config.toml; codex only)
+  --agy-project=NAME  Antigravity CLI project name or ID (default: AGY_PROJECT; agy only)
   --artifact=PATH     Explicit path to artifact repo (overrides auto-detection)
 
 Prerequisites:
@@ -3040,6 +3075,7 @@ Options:
   --model=NAME        Model forwarded to the selected adapter
   --effort=LEVEL      Reasoning effort forwarded to the selected adapter
   --codex-profile=NAME  Codex config profile ($CODEX_HOME/NAME.config.toml; codex only)
+  --agy-project=NAME  Antigravity CLI project name or ID (default: AGY_PROJECT; agy only)
 
 Prerequisites:
   - Confirmed bug report at <name>/confirmed-bugs.md (from Phase 4a)
@@ -3059,7 +3095,11 @@ Prerequisites:
         for name in names:
             cb = ws.work_dir(name) / "confirmed-bugs.md"
             line = f"  {name:<20}"
-            if cb.is_file() and cb.stat().st_size > 0:
+            try:
+                present = bool(_read_safe_file(cb.parent, cb))
+            except (OSError, UnicodeError):
+                present = False
+            if present:
                 line += "confirmed-bugs OK"
             else:
                 line += "confirmed-bugs MISSING"
@@ -3117,17 +3157,41 @@ Compare the supplied artifacts with the final workspace, explain what was reused
         return prompt + self._read_prompt_extra(ws, name)
 
     def prepare_fresh_outputs(self, ws: Workspace, name: str) -> None:
-        filenames = ["bug-severity.md", ".summary-findings.md"]
-        if _byom_path() is not None:
-            filenames.append(BYOM_REPORT_FILENAME)
-        for filename in filenames:
-            path = ws.work_dir(name) / filename
+        work = ws.work_dir(name)
+        try:
+            clear_classification(work)
+            if _byom_path() is not None:
+                (work / BYOM_REPORT_FILENAME).unlink(missing_ok=True)
+        except OSError as exc:
+            raise RuntimeError(f"cannot clear stale Phase 4b output: {exc}") from exc
+
+    def capture_output_integrity(
+        self, ws: Workspace, names: list[str], *, adapter: Path, dry_run: bool
+    ) -> dict[str, str]:
+        if dry_run:
+            return {}
+        return {name: _read_safe_file(ws.work_dir(name), ws.work_dir(name) / "confirmed-bugs.md") for name in names}
+
+    def audit_output_integrity(
+        self, ws: Workspace, names: list[str], snapshot: Any, *, adapter: Path, dry_run: bool
+    ) -> list[tuple[str, int]]:
+        failures: list[tuple[str, int]] = []
+        if dry_run:
+            return failures
+        for name in names:
+            work = ws.work_dir(name)
+            report = work / "confirmed-bugs.md"
+            with contextlib.suppress(OSError, UnicodeError):
+                if _read_safe_file(work, report) == snapshot[name]:
+                    continue
+            print(f"  {name}: classification changed read-only confirmed-bugs.md")
+            failures.append((name, 1))
             try:
-                path.unlink()
-            except FileNotFoundError:
-                pass
+                _atomic_write(work, report, snapshot[name])
+                clear_classification(work)
             except OSError as exc:
-                raise RuntimeError(f"cannot clear stale Phase 4b output {path}: {exc}") from exc
+                print(f"  {name}: could not restore confirmation outputs: {exc}")
+        return failures
 
     def invalidate_target_output(self, ws: Workspace, name: str) -> None:
         invalidate_summary(ws.work_dir(name), ws.run_dir if ws.run_dir is not None else ws.cwd)
@@ -3152,7 +3216,13 @@ Compare the supplied artifacts with the final workspace, explain what was reused
         failures: list[tuple[str, int]] = []
         for name in names:
             issues: list[str] = []
-            report = ws.work_dir(name) / "bug-severity.md"
+            work = ws.work_dir(name)
+            report = work / "bug-severity.md"
+            try:
+                confirmed_text = _read_safe_file(work, work / "confirmed-bugs.md")
+            except (OSError, UnicodeError):
+                issues.append("confirmed-bugs.md is unreadable")
+                confirmed_text = ""
             try:
                 report_info = report.lstat()
             except OSError:
@@ -3162,16 +3232,18 @@ Compare the supplied artifacts with the final workspace, explain what was reused
                     issues.append("bug-severity.md is not a regular file")
                 else:
                     try:
-                        report_text = report.read_text()
+                        report_text = _read_safe_file(work, report)
                     except (OSError, UnicodeError):
                         issues.append("bug-severity.md unreadable")
                     else:
-                        if not report_text.strip():
-                            issues.append("bug-severity.md empty")
-                        elif any(
-                            heading not in report_text for heading in ("## Summary", "## Per-entry classification")
-                        ):
-                            issues.append("bug-severity.md has an invalid structure")
+                        issue = severity_report_issue(report_text, confirmed_text) if report_text.strip() else "empty"
+                        if issue:
+                            issues.append(f"bug-severity.md {issue}")
+                            # Keep diagnostics out of the index of final reports.
+                            try:
+                                report.replace(work / "bug-severity.invalid.md")
+                            except OSError as exc:
+                                issues.append(f"cannot set aside invalid report: {exc}")
 
             fragment_issue: str | None = None
             fragment = ws.work_dir(name) / ".summary-findings.md"
@@ -3185,7 +3257,6 @@ Compare the supplied artifacts with the final workspace, explain what was reused
                 else:
                     try:
                         fragment_text = fragment.read_text()
-                        confirmed_text = (ws.work_dir(name) / "confirmed-bugs.md").read_text()
                     except (OSError, UnicodeError):
                         fragment_issue = "or confirmed-bugs.md is unreadable"
                     else:
@@ -3297,6 +3368,7 @@ Options:
   --model=NAME        Model forwarded to the selected adapter
   --effort=LEVEL      Reasoning effort forwarded to the selected adapter
   --codex-profile=NAME  Codex config profile ($CODEX_HOME/NAME.config.toml; codex only)
+  --agy-project=NAME  Antigravity CLI project name or ID (default: AGY_PROJECT; agy only)
   --artifact=PATH     Explicit path to the artifact repo (overrides auto-detection)
 
 Prerequisites:
@@ -3481,6 +3553,7 @@ Options:
   --model=NAME        Model forwarded to the selected adapter
   --effort=LEVEL      Reasoning effort forwarded to the selected adapter
   --codex-profile=NAME  Codex config profile ($CODEX_HOME/NAME.config.toml; codex only)
+  --agy-project=NAME  Antigravity CLI project name or ID (default: AGY_PROJECT; agy only)
   --artifact=PATH     Explicit path to the artifact repo (overrides auto-detection)
 
 Prerequisites:
@@ -3625,6 +3698,7 @@ Prerequisites:
                 model=self._model,
                 effort=self._effort,
                 codex_profile=self._codex_profile,
+                agy_project=self._agy_project,
                 policy_retries=self._policy_retries,
                 transient_resumes=self._transient_resumes,
                 repair_round=repair_round,
@@ -3789,6 +3863,13 @@ Prerequisites:
                 )
                 if require_active_report_link:
                     validate_report_repair_references(cfg)
+                    # The legacy agent writes the report directly, bypassing aggregate().
+                    work = ws.work_dir(name)
+                    report = work / "confirmed-bugs.md"
+                    text = _read_safe_file(work, report)
+                    clear_classification(work)
+                    if (clean := without_severity_fields(text)) != text:
+                        _atomic_write(work, report, clean)
             except (ConfirmationFailed, OSError, UnicodeError, ValueError) as exc:
                 print(f"  {name}: legacy repair identity {stage} FAILED ({exc})")
                 failures.append((name, 1))
@@ -3924,6 +4005,7 @@ Options (after <phase>):
   --model=NAME        Model forwarded to the selected adapter
   --effort=LEVEL      Reasoning effort forwarded to the selected adapter
   --codex-profile=NAME  Codex config profile ($CODEX_HOME/NAME.config.toml; codex only)
+  --agy-project=NAME  Antigravity CLI project name or ID (default: AGY_PROJECT; agy only)
   --policy-retries=N  Policy-block recovery retries (default: 40; 0 disables)
   --transient-resumes=N  Transient provider/transport session resumes (default: 20; 0 disables)
 
@@ -3949,6 +4031,7 @@ Output:
         model: str | None = None
         effort: str | None = None
         codex_profile: str | None = None
+        agy_project: str | None = None
         policy_retries = DEFAULT_POLICY_RETRIES
         transient_resumes = DEFAULT_TRANSIENT_RESUMES
         targets: list[str] = []
@@ -3963,6 +4046,8 @@ Output:
                 effort = arg[len("--effort=") :]
             elif arg.startswith("--codex-profile="):
                 codex_profile = arg[len("--codex-profile=") :]
+            elif arg.startswith("--agy-project="):
+                agy_project = arg[len("--agy-project=") :]
             elif arg.startswith("--policy-retries="):
                 raw = arg[len("--policy-retries=") :]
                 try:
@@ -3990,6 +4075,7 @@ Output:
         self._model = model if model is not None else (os.environ.get("SPECULAR_MODEL") or None)
         self._effort = effort if effort is not None else (os.environ.get("SPECULAR_EFFORT") or None)
         self._codex_profile = codex_profile
+        self._agy_project = agy_project
         self._policy_retries = policy_retries
         self._transient_resumes = transient_resumes
         self._policy_ladders: dict[str, Ladder] = {}
@@ -4147,7 +4233,7 @@ Output:
                             policy_attempt=request.policy_attempt,
                             transient_attempt=next_transient_attempt,
                             invocation_attempt=request.invocation_attempt + 1,
-                            retry_reason="transient",
+                            retry_reason=_transient_retry_reason(rc),
                         )
                         continue
                     if rc != 0:
@@ -4362,7 +4448,7 @@ Output:
                 f"--prompt={prompt.rstrip(chr(10))}",
                 "--max-turns=30",
                 f"--claude-alias={claude_alias}",
-                *_model_effort_argv(adapter, self._model, self._effort, self._codex_profile),
+                *_model_effort_argv(adapter, self._model, self._effort, self._codex_profile, self._agy_project),
                 f"--log={log_file}",
                 f"--resume-state={resume_state}",
                 *system_prompt_args,

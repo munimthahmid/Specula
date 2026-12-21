@@ -10,7 +10,7 @@ The skills go to `~/.kiro/skills`, and the MCP servers are registered for your u
 
 ## Models and accounts
 
-Kiro also reads `KIRO_MODEL` and `KIRO_EFFORT`; `kiro-cli chat --list-models` lists the model IDs, for example `claude-sonnet-5.5`. The effort levels a model accepts depend on the model. Without a model or effort, Kiro uses its own defaults: the `chat.defaultModel` setting, or the model of the selected Kiro agent.
+Specular's Kiro CLI adapter also reads `KIRO_MODEL` and `KIRO_EFFORT`; `kiro-cli chat --list-models` lists the model IDs, for example `claude-sonnet-5.5`. The effort levels a model accepts depend on the model. Without a model or effort, Kiro uses its own defaults: the `chat.defaultModel` setting, or the model of the selected Kiro agent.
 
 ## Sandbox
 

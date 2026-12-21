@@ -29,7 +29,7 @@ Record: cited `file:line`(s), the call chain, the reachability assessment, safeg
 Search what the developers themselves know and believe about this behavior — as
 **evidence** the later verdict weighs, never a verdict now.
 
-1. **Issue tracker.** Open/closed issues, PRs, discussions naming the code, the function, or the behavior.
+1. **Issue tracker.** Prior reports of this defect in any state: open issues, open (unmerged) PRs, merged fixes, and issues closed without a fix (stale, not planned, won't fix). A report may name the affected file or function, or only the symptom a user sees, and may be filed against another component or integration that exposes the same defect. Look for all of these.
 2. **Commits / blame.** `git log` / `git blame` on the site; read messages and linked PRs for stated intent ("trade-off", "we accept this", "should be safe even if…").
 3. **Comments / docs.** Comments near the code (TODO, FIXME, "known issue", "by design"), plus design docs / RFCs.
 4. **Tests.** What existing tests assert — a test that sets up this exact scenario and asserts the current behavior is evidence the developers consider it correct.
@@ -38,26 +38,29 @@ Record what you find, verbatim, with cites. **Do NOT classify it bug/not-bug her
 
 ## Step 3: Known-status / precedent — the ONE allowed drop
 
-Determine whether this finding merely **duplicates an already-reported bug**. It
-counts as *known* **only** if an existing **issue / PR / CVE / advisory (or a prior
-Specular dataset entry) has already reported THIS exact defect** — the SAME
-mechanism at the SAME site — as a filed bug. The bar is about *a report already
-existing in the tracker*, **not** about developer awareness. So the following do
-**NOT** count as known — KEEP the finding and let Phase 2 decide it, because
-finding-and-confirming an unreported problem is a real bug even if someone
-suspected it:
+Classify the finding's novelty from the evidence Step 2 gathered, by how much of
+this defect is already on record:
 
-- a developer merely being **aware** it might be a problem — a comment / `TODO` / `FIXME` / "this might be unsafe" / "could be racy" / "we don't handle X yet". Suspicion is not a filed report; if we find and confirm it, it is our bug.
-- a "known limitation" note about a *different* aspect;
-- a same-shape precedent applied to a **different** field/message/step — re-verify EACH of the precedent's prerequisites at the new site; a matching shape alone is not the same bug;
-- you spotting the gap yourself.
+- **`KNOWN`** — an existing **issue / PR / CVE / advisory (or a prior Specular dataset entry) already reports this defect**, in any state: open, fixed, or closed without a fix (stale, not planned, won't fix). A report filed against another component or integration counts when it, or a PR linked to it, identifies the same root cause, or when it describes the same trigger the finding uses, even without naming the root cause.
+- **`PARTIALLY KNOWN`** — part of the finding is already known and part is not:
+  - the bug needs several defects, and an existing report covers some of them;
+  - the same wrong outcome has several trigger paths, and an existing report covers another path. The same wrong outcome means the same operation or state going wrong in the same way; a shared symptom class alone, such as data loss, a crash, or a deadlock, is not enough;
+  - a report against another component describes the symptom but not the root cause, and the finding shows an independent trigger path;
+  - a code comment or document describes this same failure (for example, a `TODO` / `FIXME` / "known issue" note that names it).
 
-**Before you record `Novelty: NEW`, confirm you actually ran the Step-2 tracker search — and that it covered recently merged / closed PRs, not just open issues (a fix that landed days ago still makes the bug KNOWN, not NEW). `NEW` asserts you looked and found nothing reporting THIS mechanism at THIS site; it is never the default for "I didn't check". If you cite a `KNOWN` match, it must be the same mechanism — a report about a different site/field/message is not a match.**
+  Cite each report or comment, and state which part is known and which part is new.
+- **`NEW`** — none of the above. These do **not** make a finding known or partially known; cite them as evidence where relevant:
+  - a vague comment that does not describe this failure ("not thread-safe", "this might be unsafe", "could be racy");
+  - a "known limitation" note about a *different* aspect;
+  - a same-shape precedent at a **different** field/message/step with its own consequence — re-verify EACH of the precedent's prerequisites at the new site; a matching shape alone is not the same bug;
+  - you spotting the gap yourself.
+
+**Before you record `NEW` or `PARTIALLY KNOWN`, make sure the Step-2 search covered every kind of prior report it lists. `NEW` asserts you looked and found nothing that reports this defect or any part of it; it is never the default for "I didn't check".**
 
 Then apply the single pre-filter:
 
-- **Code-review-sourced AND an existing issue/PR/CVE has already reported this exact defect** → **DROP** now: a code-review reproduction of an already-reported bug is a duplicate, not a new bug. Record `Status: DROPPED (code-review × known, cite: <URL/dataset-id>)` and write no `repro/` test.
-- **Otherwise** (MC-found with an actual counterexample — new or known; or any finding not already reported) → proceed to Phase 2. Do not drop; the verdict is decided after reproduction.
+- **Code-review-sourced AND `KNOWN`** → **DROP** now: a code-review reproduction of an already-reported bug is a duplicate, not a new bug. Record `Status: DROPPED (code-review × known, cite: <URL/dataset-id>)` and write no `repro/` test.
+- **Otherwise** (MC-found with an actual counterexample, whatever its novelty; or a code-review finding that is `NEW` or `PARTIALLY KNOWN`) → proceed to Phase 2. Do not drop; the verdict is decided after reproduction.
 
 ---
 

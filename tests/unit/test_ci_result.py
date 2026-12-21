@@ -192,6 +192,22 @@ def test_status_semantics_are_unchanged(workspace: tuple[Path, Path, Path], stat
     assert bool(issues.index(work)) == (status in issues.LIVE)
 
 
+def test_only_final_severity_report_rates_live_findings(workspace: tuple[Path, Path, Path]) -> None:
+    source, old, work = workspace
+    unrated = finding("MC-2", "MASKED")
+    del unrated["severity"]
+    result(work, [finding(), unrated, finding("MC-3", "FALSE POSITIVE")])
+    assert ci_result.generate(work, source, "v2", old) == "FAIL"
+    report = (work / "bug-severity.md").read_text()
+    assert "| CR-3 | REPRODUCED | High |" in report
+    assert "| MC-2 | MASKED | Unassessed |" in report
+    assert "| MC-3 | FALSE POSITIVE | — |" in report
+    assert "- High: 1" in report
+    assert "- Unassessed unresolved findings: 1" in report
+    for name in ("confirmed-bugs.md", ".summary-findings.md"):
+        assert "High" not in (work / name).read_text()
+
+
 def test_no_findings_generates_empty_valid_reports(workspace: tuple[Path, Path, Path]) -> None:
     source, old, work = workspace
     result(work, [])

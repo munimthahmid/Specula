@@ -41,7 +41,26 @@ elif phase == "spec_validation":
 elif phase == "bug_confirmation_turn":
     (spec / "candidates.json").write_text('{"generated_by":"consolidate","findings":[]}')
 elif phase == "bug_classification":
-    (work / "bug-severity.md").write_text("# Severity Classification\n\n## Summary\n\n## Per-entry classification\n")
+    (work / "bug-severity.md").write_text(
+        """# Severity Classification — target
+
+## Summary
+
+- Total entries: 0
+- Reproduced bugs: 0
+- Severity-bearing findings: 0
+- Critical: 0
+- High: 0
+- Medium: 0
+- Low: 0
+- No-severity dispositions: 0
+
+## Per-entry classification
+
+| Entry | Finding | Status | Severity | Reasoning |
+|-------|---------|--------|----------|-----------|
+"""
+    )
     (work / ".summary-findings.md").write_text(
         "No findings.\n\n## Findings\n\n- Other dispositions: 0.\n\n## Validation limits\n\nFixture only.\n"
     )

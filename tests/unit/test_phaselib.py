@@ -55,13 +55,18 @@ import specular.progress as progress_module  # noqa: E402
 import specular.quota as quota  # noqa: E402
 from specular import notes, phaselib, resource_summary, resumelib, snapshotlib, tlc_tasks  # noqa: E402
 from specular.adapters.utils.policy import POLICY_BLOCKED_RC  # noqa: E402
-from specular.adapters.utils.transient import AUTH_REFRESH_FAILURE_RC, TRANSIENT_FAILURE_RC  # noqa: E402
+from specular.adapters.utils.transient import (  # noqa: E402
+    AUTH_REFRESH_FAILURE_RC,
+    STALL_TIMEOUT_RC,
+    TRANSIENT_FAILURE_RC,
+)
 from specular.output_index import BYOM_REPORT_FILENAME  # noqa: E402
 from specular.progress import ProgressConfig, RunningAgent  # noqa: E402
 from specular.rules import RULES_SEPARATOR, RULES_TITLE, rules_block, with_rules  # noqa: E402
 from specular.skill_refs import CODEX_PLUGIN_NAME, prompt_skill_ids  # noqa: E402
 
 NAME = "footest"
+EMPTY_SEVERITY = (Path(__file__).parents[1] / "fixtures/empty-severity.md").read_text()
 
 
 def _running_tlc_task(case: unittest.TestCase, work: Path, owner: Path) -> tuple[Path, Callable[[], None]]:
@@ -901,6 +906,15 @@ class TestArgErrors(PhaseCase):
         rc, out = self.dry_run(spec, extra=["--agent=codex", "--codex-profile=glm"])
         self.assertEqual(rc, 0, out)
         self.assertIn("--codex-profile=glm", out)
+
+    def test_agy_project_appears_only_in_agy_dry_run_command(self) -> None:
+        spec = BY_KEY["code_analysis"]
+        rc, out = self.dry_run(spec, extra=["--agent=agy", "--agy-project=my-proj"])
+        self.assertEqual(rc, 0, out)
+        self.assertIn("--agy-project=my-proj", out)
+        rc, out = self.dry_run(spec, extra=["--agent=claude-code", "--agy-project=my-proj"])
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("--agy-project=", out)
 
     def test_bad_max_parallel(self) -> None:
         rc, out = self.run_phase("code_analysis", ["--max-parallel=abc", self.artifact_flag(), NAME])
@@ -2001,8 +2015,7 @@ class TestHandoffGate(PhaseCase):
             '    printf "bug report\n" > "$SPECULAR_WORK_DIR/spec/bug-report.md" ;;\n'
             '  bug_confirmation) printf "confirmed\n" > "$SPECULAR_WORK_DIR/confirmed-bugs.md" ;;\n'
             "  bug_classification)\n"
-            '    printf "# Severity Classification\\n\\n## Summary\\n\\n## Per-entry classification\\n" '
-            '> "$SPECULAR_WORK_DIR/bug-severity.md"\n'
+            f'    printf %s {shlex.quote(EMPTY_SEVERITY)} > "$SPECULAR_WORK_DIR/bug-severity.md"\n'
             '    printf "No impact-bearing findings were recorded.\\n\\n## Findings\\n\\n- Other dispositions: 0.\\n\\n## Validation limits\\n\\nNo finding-specific validation limits were recorded.\\n" '
             '> "$SPECULAR_WORK_DIR/.summary-findings.md"\n'
             "    ;;\n"
@@ -2026,6 +2039,8 @@ class TestHandoffGate(PhaseCase):
                     self.seed(["spec/MC.tla"])
                 elif spec["key"] == "spec_validation":
                     self.seed(["modeling-brief.md"])
+                elif spec["key"] == "bug_classification":
+                    (self.work_dir() / "confirmed-bugs.md").write_text(TestBugClassificationOutputs.CONFIRMED)
                 resumelib.initialize_run(self.run_dir)
                 resumelib.save_configuration(self.run_dir, {"agent": self.adapter.stem})
                 args = [f"--agent={self.adapter.stem}", *extra_args]
@@ -2308,20 +2323,12 @@ class TestHandoffGate(PhaseCase):
 
 class TestBugClassificationOutputs(PhaseCase):
     CONFIRMED = "| Entry | Finding | Status | Counts as final bug? |\n|---|---|---|---|\n\n"
-    SEVERITY = (
-        "# Severity Classification — target\n\n"
-        "## Summary\n\n"
-        "- Total entries: 0\n"
-        "- Reproduced bugs: 0\n"
-        "- Severity-bearing findings: 0\n"
-        "- Critical: 0\n"
-        "- High: 0\n"
-        "- Medium: 0\n"
-        "- Low: 0\n"
-        "- No-severity dispositions: 0\n\n"
-        "## Per-entry classification\n\n"
-        "| Entry | Finding | Status | Severity | Reasoning |\n"
-        "|-------|---------|--------|----------|-----------|\n"
+    SEVERITY = EMPTY_SEVERITY
+    ONE_HIGH = (
+        EMPTY_SEVERITY.replace("Total entries: 0", "Total entries: 1")
+        .replace("Reproduced bugs: 0", "Reproduced bugs: 1")
+        .replace("High: 0", "High: 1")
+        + "| 1 | MC-1 | REPRODUCED | High | A delayed response causes one request to fail. |\n"
     )
     FINDINGS = (
         "No impact-bearing findings were recorded.\n\n"
@@ -2393,6 +2400,46 @@ class TestBugClassificationOutputs(PhaseCase):
         summary = (self.work_dir() / "summary.md").read_text()
         self.assertIn("Run status: **Incomplete**", summary)
         self.assertIn("The findings summary is unavailable", summary)
+
+    def test_invalid_ratings_are_not_published_or_retried(self) -> None:
+        self.seed_complete_summary()
+        for bad in (
+            "## Summary\n\n## Per-entry classification\n",
+            self.ONE_HIGH,
+            self.SEVERITY.replace("Low: 0", "Low: 1"),
+        ):
+            with self.subTest(bad=bad):
+                self.write_adapter(self.write_output("bug-severity.md", bad))
+                rc, out = self.run_classification()
+                self.assertEqual(rc, 1, out)
+                self.assertIn("Phase 4b output invalid", out)
+                self.assertFalse((self.work_dir() / "summary.md").exists())
+                self.assertFalse((self.work_dir() / "bug-severity.md").exists())
+                self.assertEqual((self.work_dir() / "bug-severity.invalid.md").read_text(), bad)
+
+    def test_cannot_rewrite_confirmation_to_match_classification(self) -> None:
+        self.write_adapter(
+            self.write_output("confirmed-bugs.md", self.CONFIRMED.rstrip() + "\n| 1 | MC-1 | REPRODUCED | yes |\n")
+            + self.write_output("bug-severity.md", self.ONE_HIGH)
+        )
+        rc, out = self.run_classification()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("changed read-only", out)
+        self.assertEqual((self.work_dir() / "confirmed-bugs.md").read_text(), self.CONFIRMED)
+        self.assertFalse((self.work_dir() / "bug-severity.md").exists())
+
+    def test_rating_in_summary_is_omitted_without_failing_classification(self) -> None:
+        self.write_adapter(
+            self.write_output("bug-severity.md", self.SEVERITY)
+            + self.write_output(
+                ".summary-findings.md",
+                self.FINDINGS.replace("Other dispositions", "Severity: High. Other dispositions"),
+            )
+        )
+        rc, out = self.run_classification()
+        self.assertEqual(rc, 0, out)
+        self.assertIn("contains a severity rating", out)
+        self.assertNotIn("Severity: High", (self.work_dir() / "summary.md").read_text())
 
     def test_requires_severity_output(self) -> None:
         self.seed_complete_summary()
@@ -2620,7 +2667,7 @@ class TestBugClassificationOutputs(PhaseCase):
             "| 1 | MC-1 | REPRODUCED | yes |\n\n"
         )
         self.write_adapter(
-            self.write_output("bug-severity.md", self.SEVERITY)
+            self.write_output("bug-severity.md", self.ONE_HIGH)
             + self.write_output(".summary-findings.md", self.FINDINGS)
         )
 
@@ -2960,6 +3007,17 @@ class TestLegacyRepairIdentityFinalization(PhaseCase):
 
         self.assertEqual(rc, 1, out)
         self.assertIn("finding_id 'MC-WRONG' conflicts with report identity 'MC-1'", out)
+
+    def test_legacy_confirmation_omits_prior_severity(self) -> None:
+        report = (
+            TestBugClassificationOutputs.CONFIRMED.rstrip()
+            + "\n| 1 | MC-1 | MASKED | no |\n\n## Entry 1: Guarded\n- **Status**: MASKED\n"
+        )
+        self._legacy_fixture(report + "- **Severity**: High\n")
+        self.set_env("LEGACY_NO_RR", "1")
+        rc, out = self._run_legacy()
+        self.assertEqual(rc, 0, out)
+        self.assertEqual((self.work_dir() / "confirmed-bugs.md").read_text(), report)
 
     def test_legacy_report_without_repair_requests_is_a_noop(self) -> None:
         self._legacy_fixture(
@@ -3788,6 +3846,13 @@ class TestRunAgentBlocking(PhaseCase):
             ("74 74 72 0", AUTH_REFRESH_FAILURE_RC, 3),
             # The ordinary transient budget is unaffected by an earlier refresh failure.
             ("72 74 74 74 0", 0, 5),
+            # A stalled invocation resumes up to STALL_TIMEOUT_RESUMES (3) times.
+            (f"{STALL_TIMEOUT_RC} 0", 0, 2),
+            (
+                f"{STALL_TIMEOUT_RC} {STALL_TIMEOUT_RC} {STALL_TIMEOUT_RC} {STALL_TIMEOUT_RC} {STALL_TIMEOUT_RC}",
+                STALL_TIMEOUT_RC,
+                4,
+            ),
         )
         for codes, expected_rc, invocations in cases:
             with self.subTest(codes=codes):
@@ -3806,6 +3871,46 @@ class TestRunAgentBlocking(PhaseCase):
                 self.assertEqual(rc, expected_rc, text)
                 self.assertEqual(count.read_text(), "x" * invocations)
                 self.assertEqual(text, f"attempt-{invocations}\n")
+
+    def test_stall_timeout_resumes_exact_session_with_stall_recovery_prompt(self) -> None:
+        adapter = self.tmp() / "adapter.sh"
+        count = self.tmp() / "count"
+        captures = self.tmp()
+        adapter.write_text(
+            "#!/bin/sh\n"
+            "set -eu\n"
+            'printf x >> "$COUNT_FILE"\n'
+            'attempt=$(wc -c < "$COUNT_FILE" | tr -d " ")\n'
+            'for arg do case "$arg" in '
+            "--prompt-file=*) prompt=${arg#*=} ;; "
+            "--log=*) log=${arg#*=} ;; "
+            "--resume-state=*) resume=${arg#*=} ;; "
+            "esac; done\n"
+            'if [ ! -f "$resume" ]; then printf "conv-stall-session\\n" > "$resume"; fi\n'
+            'cp "$prompt" "$CAPTURE_DIR/prompt-$attempt.md"\n'
+            'printf "attempt-%s\\n" "$attempt" > "$log"\n'
+            f'if [ "$attempt" -eq 1 ]; then exit {STALL_TIMEOUT_RC}; fi\n'
+            "exit 0\n"
+        )
+        adapter.chmod(0o755)
+        self.set_env("COUNT_FILE", str(count))
+        self.set_env("CAPTURE_DIR", str(captures))
+        with mock.patch("specular.phaselib.time.sleep"):
+            rc, text = phaselib.run_agent_blocking(
+                adapter,
+                "original finding prompt",
+                captures / "turn.prompt.md",
+                captures / "turn.log",
+                phase_key="bug_confirmation",
+                work_dir=self.work_dir(),
+                claude_alias="profile",
+            )
+        self.assertEqual(rc, 0, text)
+        self.assertEqual(text, "attempt-2\n")
+        self.assertEqual((captures / "prompt-1.md").read_text(), "original finding prompt")
+        resumed_prompt = (captures / "prompt-2.md").read_text()
+        self.assertIn("stalled with no progress", resumed_prompt)
+        self.assertIn("/dev/null", resumed_prompt)
 
     def test_rate_limit_replay_preserves_exact_session_and_spent_retry_budgets(self) -> None:
         adapter = self.tmp() / "adapter.sh"

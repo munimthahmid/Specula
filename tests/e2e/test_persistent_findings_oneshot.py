@@ -153,7 +153,9 @@ class OneShotFindings(unittest.TestCase):
         fixture = fixtures.IncrementalCLI()
         fixture.setUp()
         self.addCleanup(fixture.doCleanups)
-        adapter = fixture.helper._ci_init_adapter(fixture.root)
+        adapter = fixture.helper._ci_init_adapter(
+            fixture.root, findings=(("MC-1", "REPRODUCED"), ("MC-2", "REPRODUCED"))
+        )
         self.assertEqual(adapter, fixture.adapter)
         helper = adapter.with_suffix(".issue.py")
         helper.write_text(

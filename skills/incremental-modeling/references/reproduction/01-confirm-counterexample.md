@@ -6,7 +6,7 @@ This is a thin entry point. Read and follow the installed Specular **bug-confirm
 
 - Collect code-review Scenarios in the current `modeling-brief.md`, as in one-shot runs. Record actual MC counterexamples in `spec/bug-report.md` and the standard `spec/findings.json` format; use an empty findings list when MC found no violation. A Scenario with no counterexample remains code-review-sourced.
 - Each MC finding names its violated property, saved TLC output/trace, current source revision, reference Actions, and update Scenario. A focused-only violation must also be admitted by full current reference behavior, or have a valid open/discharge argument.
-- Match persistent findings before expensive confirmation. Reuse applicable historical conclusions without repeating reproduction. Preserve the main bug-confirmation workflow's code-review × already-reported pre-filter.
+- Match persistent findings before expensive confirmation. Reuse applicable historical conclusions without repeating reproduction. Preserve the main bug-confirmation workflow's code-review × known pre-filter.
 
 ## Incremental Context
 

@@ -32,7 +32,6 @@ about what it knows avoids a P3 agent inventing code-review entries it never saw
       "title": "<one-line title, matches the bug-report heading>",
       "source": "model-checking",
       "scenario": "<scenario name/number>",
-      "severity": "Critical | High | Medium",
       "invariant": "<invariant violated>",
       "config": "MC_hunt_xxx.cfg",
       "counterexample": "spec/output/MC_hunt_xxx_violation.out",

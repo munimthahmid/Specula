@@ -142,7 +142,7 @@ Keep `~/.specular/runs` and your CI directories if you need the results.
 
 The agent sandbox is off by default, and normal runs do not need it. `specular setup` does not install its dependencies.
 
-To use it with Claude Code, Codex, Cursor CLI, Antigravity CLI, or GitHub Copilot CLI, install Node.js 20.11+ and SRT:
+To use it with Claude Code, Codex, Cursor CLI, Antigravity CLI, GitHub Copilot CLI, or OpenCode, install Node.js 20.11+ and SRT:
 
 ```bash
 npm install -g @anthropic-ai/sandbox-runtime
@@ -158,7 +158,7 @@ export SPECULAR_SANDBOX_EXTRA_WRITE="/path/to/source:$HOME/.cache"
 specular run --artifact=/path/to/source "name|owner/repository|language|reference"
 ```
 
-The sandbox is a guardrail, not a security boundary: its default policy restricts writes but leaves reads and network access open. Kiro CLI, OpenCode and Pi do not run in it; they print a warning and run without it. The first sandboxed run copies the default policy to `~/.specular/sandbox.json` unless a policy already exists there or in `.specular/sandbox.json` in the launch directory. Read the [sandbox guide](../scripts/launch/sandbox/README.md) before enabling it or tightening the policy.
+The sandbox is a guardrail, not a security boundary: its default policy restricts writes but leaves reads and network access open. Kiro CLI and Pi do not run in it; they print a warning and run without it. The first sandboxed run copies the default policy to `~/.specular/sandbox.json` unless a policy already exists there or in `.specular/sandbox.json` in the launch directory. Read the [sandbox guide](../scripts/launch/sandbox/README.md) before enabling it or tightening the policy.
 
 ### First run
 
@@ -393,6 +393,8 @@ runs/<run-id>/
 
 Start from the run-level `index.md`: it links each target's `.specular-output/index.md`, which opens with the target's `summary.md` and then the confirmation and severity reports. `summary.md` is the main results report: run status, confirmed and masked bugs, validation limits, and resource usage. `pipeline-summary.md` is the run's final status, and `runs/latest` points to the newest run.
 
+Read `confirmed-bugs.md` for each finding’s status and evidence. Look up its finding ID in `bug-severity.md` for the final impact rating and rationale. With `--skip-classification`, Specular produces no new ratings. A change to the confirmation results invalidates previous ratings.
+
 `--keep-original` runs every phase on a private copy of the `--artifact` checkout and writes the source changes to `changes.patch`. It needs roughly one extra copy of the checkout and its Git history, and rejects layouts such as submodules, nested repositories, and linked worktrees. Without the sandbox, it does not prevent a command from deliberately writing to the original path.
 
 `--no-isolate` selects the legacy layout, which writes to `.specular-output/` in the current directory, or `<name>/.specular-output/` for several targets. It cannot be combined with `--keep-original`.
@@ -408,6 +410,20 @@ specular run --tlc-memory-limit=64G ...
 ```
 
 The budget covers TLC heap and direct memory only, so leave headroom for the OS and other JVM memory. For an individual phase or an interactive agent session, use `SPECULAR_TLC_MEMORY_LIMIT=64G`. TLC workers are not limited by default; `--tlc-worker-limit=N` sets a total for the run.
+
+### Apalache
+
+[Apalache](https://apalache-mc.org/docs/apalache/running.html) uses a solver to check executions up to a fixed number of steps. Install the [distribution](https://github.com/apalache-mc/apalache/releases) and put its `bin/` directory on `PATH` (tested with 0.63.0 and Java 21). The spec must pass Apalache’s [type checker](https://apalache-mc.org/docs/apalache/typechecker-snowcat.html).
+
+```bash
+specular run mysys --artifact=/path/to/repo --checker=apalache-mc
+```
+
+Each model check uses `apalache-mc check` with the selected TLC configuration. The default bound is 10 steps. To change it, pass `-d N` with a positive integer to the model checking tool or `scripts/tlc/run_model_check.sh`. A successful check covers only that bound. Exit 12 means Apalache found a counterexample. The log lists the output directory under `<log>.apalache/`, including [ITF traces](https://apalache-mc.org/docs/adr/015adr-trace.html) on violations.
+
+Use `-w auto` or `-w 1` for one solver and `-D` to check deadlocks. The `-m` heap limit and `-M` off-heap reservation default to 1 GiB each. Solver memory can exceed the reservation. Simulation, checkpoints, continuation, action composition and TLC JSON output are unsupported.
+
+Specular disables local `.apalache.json` overrides and rejects TLC configurations with `CONSTRAINT`, `ACTION_CONSTRAINT`, `SYMMETRY`, `VIEW`, `ALIAS` or `POSTCONDITION`, which Apalache 0.63 ignores, and with `PROPERTY`, because Apalache ignores fairness. Apalache reads a name that starts with one of these keywords, such as `VIEW_SAFE`, as the keyword, so rename such definitions. Use TLC when a check depends on these directives. Implementation trace validation still uses TLC.
 
 ### WarpSpec
 

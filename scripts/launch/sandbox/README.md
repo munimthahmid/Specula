@@ -35,9 +35,14 @@ agent's own state (Cursor CLI: this workspace's chats and project data;
 Antigravity CLI: `~/.gemini/antigravity-cli`; GitHub Copilot CLI: the session it
 runs and its session database; Codex: `sessions/`, `thread-writer-locks/` and
 `installation_id` in `CODEX_HOME`, and its SQLite state, which the adapter keeps
-in `CODEX_HOME/specular-sandbox-state` while sandboxed). `--allow-pty` lets one run open
-pseudo-terminals on macOS (srt's `allowPty`); Antigravity CLI runs its shell
-commands in one. It also allows the other `/dev/ttys*` devices, so only an
+in `CODEX_HOME/specular-sandbox-state` while sandboxed; OpenCode: its data, state
+and cache directories). The adapter runs OpenCode 2 with `--standalone`, so a
+running OpenCode background service cannot take the run outside the sandbox, and
+stops before launch if `OPENCODE_DB` is outside the data directory. OpenCode's
+configuration directories stay read-only, and OpenCode 1 exits if it cannot add a
+`.gitignore` to one, so for it the adapter first writes that file where it is missing.
+`--allow-pty` lets one run open pseudo-terminals on macOS (srt's `allowPty`);
+Antigravity CLI runs its shell commands in one. It also allows the other `/dev/ttys*` devices, so only an
 adapter that needs it passes it.
 Config is resolved in order: `--config PATH` → `<cwd>/.specular/sandbox.json` →
 `~/.specular/sandbox.json` (written from the default on first run).

@@ -38,6 +38,8 @@ _LAUNCHER_LOCKS: dict[tuple[Path, Path], tuple[Path, int]] = {}
 _LOCK_GUARD = threading.Lock()
 START_DESCRIPTION = (
     "Start model checking or simulation in the background with Specular's configured checker (default TLC). "
+    "Apalache requires a typed spec and uses bounded checks only (-d positive steps, default 10, -w 1). "
+    "With Apalache omit -S, -n, -p, -f, -k, -C, -A and -j. Read its output directory for ITF traces. "
     "Prefer this over starting java/tlc2.TLC in a shell. Returns a durable task ID, log paths, and waiting instructions. "
     "Pass wrapper options separately. Use -m and -M for memory reservations (TLC heap and off-heap), -w workers (auto), "
     "-t minutes (180); choose memory/workers within the run budget. Simulation: -S -n traces -p depth. "

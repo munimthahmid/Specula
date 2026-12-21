@@ -24,8 +24,8 @@ For every candidate, run `guide.md` in full on that ONE finding: Phase 1
 nothing except the code-review × known drop) → Phase 2 (reproduction) → decide
 exactly one verdict from the decision table, using the investigation record plus
 the reproduction result. Apply **only** the skill's single pre-filter (code-review
-× already-reported → drop — an existing issue/PR/CVE reported this exact defect;
-developer suspicion or a TODO does NOT count). Invent no other pre-filter — never
+× `KNOWN` → drop — an existing issue/PR/CVE already reports this defect; a
+`PARTIALLY KNOWN` finding is not dropped). Invent no other pre-filter — never
 skip a candidate as "defensive coding", "style", or "theoretical-only".
 
 For `PENDING REPAIR`, the per-finding step produces only a semantic draft under
@@ -58,7 +58,7 @@ If you cannot honestly answer these in the finding's favour, do NOT manufacture 
 | MC | `MASKED`, `ENV_LIMITED`, `PENDING REPAIR`, `NEEDS MORE INFO` | `FALSE POSITIVE`, `DROPPED` |
 | Code Review | `MASKED`, `ENV_LIMITED`, `FALSE POSITIVE`, `DROPPED`, `NEEDS MORE INFO` | `PENDING REPAIR` |
 
-`DROPPED` remains only for the code-review × already-reported pre-filter. Every honest outcome beats a fabricated `REPRODUCED`.
+`DROPPED` remains only for the code-review × `KNOWN` pre-filter. Every honest outcome beats a fabricated `REPRODUCED`.
 
 ## 3. Aggregate
 Write every finding's entry to {{report}} (one `repro/` test per non-dropped
@@ -66,7 +66,7 @@ finding under {{repro_dir}}). The report is consumed by Phase 4b and the repair
 loop, so use this canonical structure exactly:
 
 - Title `# Confirmation Report — <case>`, then `## Final Result`
-- `Reproduced bugs: <N> = <NEW> NEW + <KU> KNOWN-unfixed + <KF> KNOWN-fixed + <U> UNKNOWN`
+- `Reproduced bugs: <N> = <NEW> NEW + <P> PARTIALLY KNOWN + <KU> KNOWN-unfixed + <KF> KNOWN-fixed + <U> UNKNOWN`
 - `Masked live findings: <M>`
 - `Env-limited findings: <E>`
 - `False positives: <FP>`

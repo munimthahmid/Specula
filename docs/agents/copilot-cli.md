@@ -11,7 +11,7 @@ Both options register the MCP servers for your user in `COPILOT_HOME`.
 
 ## Models and accounts
 
-Copilot also reads `COPILOT_MODEL`. Without a model or effort, it uses the defaults in its own settings.
+Specular's Copilot CLI adapter also reads `COPILOT_MODEL`. Without a model or effort, Copilot uses the defaults in its own settings.
 
 ## Sandbox
 
