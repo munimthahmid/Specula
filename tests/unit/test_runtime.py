@@ -460,6 +460,43 @@ def test_native_checker_version_and_ci_identity(tmp_path: Path, monkeypatch: pyt
         assert check_key(pipeline(), "") is None
 
 
+def test_statehound_ci_identifies_the_selected_engine(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from specular.ci_identity import check_key
+    from specular.ci_workflow import CIPipeline
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(runtime, "ROOT", tmp_path / "checkout")
+    runtime.ROOT.mkdir()
+    monkeypatch.setenv("PATH", str(tmp_path))
+    checker = tmp_path / "statehound"
+    checker.write_text(
+        "#!/bin/sh\n"
+        'hash=$("$STATEHOUND_EVERYSTATE") || exit 1\n'
+        'echo "statehound 0.4.2 (engine: everystate 0.4.1, sha256:$hash)"\n'
+    )
+    checker.chmod(0o755)
+    engine = tmp_path / "custom engine"
+    monkeypatch.setenv("STATEHOUND_EVERYSTATE", "./custom engine")
+
+    def pipeline() -> CIPipeline:
+        p = CIPipeline()
+        assert p.parse_args(["--incremental", f"--ci-dir={tmp_path}", "--checker=statehound", "--model=test"]) is None
+        return p
+
+    engine.write_text("#!/bin/sh\necho " + "a" * 64 + "\n")
+    engine.chmod(0o755)
+    first = pipeline()
+    original = check_key(first, "")
+    assert original and first.checker_version and "a" * 64 in first.checker_version
+    engine.write_text("#!/bin/sh\necho " + "b" * 64 + "\n")
+    changed = check_key(pipeline(), "")
+    assert changed and changed != original
+    # Older wrappers and failed version probes cannot identify the engine.
+    for body in ("echo 'statehound 0.4.1'", "exit 1"):
+        checker.write_text(f"#!/bin/sh\n{body}\n")
+        assert check_key(pipeline(), "") is None
+
+
 def test_rejected_preflight_does_not_create_run(tmp_path: Path) -> None:
     p = Pipeline()
     assert p.parse_args(["--run-id=untouched", "example"]) is None
@@ -796,3 +833,15 @@ def test_failed_preflight_preserves_fresh_context_checkpoint(tmp_path: Path, mon
     assert marker.read_text() == "unfinished"
     assert json.loads(metadata.read_text())["cli_version"] == "1.6.0"
     assert not (tmp_path / "latest").is_symlink()
+
+
+def test_native_checker_finds_a_dependency_executable_off_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    scripts = tmp_path / "venv/bin"
+    scripts.mkdir(parents=True)
+    binary = scripts / "manyan"
+    binary.write_text("#!/bin/sh\n")
+    binary.chmod(0o755)
+    monkeypatch.setattr(runtime, "ROOT", tmp_path)
+    monkeypatch.setattr("sysconfig.get_path", lambda name: str(scripts))
+    monkeypatch.setenv("PATH", str(tmp_path))
+    assert runtime.native_checker("manyan") == binary

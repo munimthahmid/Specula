@@ -19,6 +19,8 @@ CONFIRMATION_REQUEST = ".context-control/confirmation.json"
 # (agent-requested compaction and the confirmation yield). ``incremental`` is the
 # CI update workflow; ``main`` is the main session of single-session orchestration.
 CONTEXT_CONTROL_PHASES = frozenset({"incremental", "main"})
+# Agents with a native compactor. Both the context tools and policy recovery use this list.
+COMPACTION_AGENTS = frozenset({"agy", "claude-code", "codex", "copilot-cli", "kiro-cli", "opencode", "pi"})
 REPAIR_SNAPSHOT = "spec/.repair-phase3-snapshot.json"
 CONFIRMATION_YIELD_RC = 73
 CONFIRMATION_TOOL = "request_bug_confirmation"

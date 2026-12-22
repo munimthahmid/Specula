@@ -261,6 +261,8 @@ class AdapterCase(unittest.TestCase):
             ]
         if name == "pi":
             lines += [
+                'printf "%s\\n" "${PI_CODING_AGENT_DIR-<unset>}" "${PI_CODING_AGENT_SESSION_DIR-<unset>}"'
+                ' > "${ADAPTER_PI_DIRS_FILE:-/dev/null}"',
                 'if [[ -n "${ADAPTER_PI_SESSION_FIXTURE:-}" ]]; then',
                 '  mkdir -p "$TMPDIR/pi-subagent-session-test/run-0"',
                 '  cp "$ADAPTER_PI_SESSION_FIXTURE" "$TMPDIR/pi-subagent-session-test/run-0/session.jsonl"',

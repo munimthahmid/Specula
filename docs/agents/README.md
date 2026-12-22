@@ -17,7 +17,7 @@ Yes means Specular supports the feature for that agent, No means it does not, an
 | [Cursor CLI](cursor-cli.md) | `cursor-cli` | [Yes](cursor-cli.md#models-and-accounts) | Yes | [No](cursor-cli.md#resource-monitoring) | [Opt-in](cursor-cli.md#resource-monitoring) |
 | [Kiro CLI](kiro-cli.md) | `kiro-cli` | Yes | [No](kiro-cli.md#sandbox) | [No](kiro-cli.md#resource-monitoring) | [No](kiro-cli.md#resource-monitoring) |
 | [OpenCode](opencode.md) | `opencode` | Yes | [Yes](opencode.md#sandbox) | Yes | [No](opencode.md#resource-monitoring) |
-| [Pi](pi.md) | `pi` | Yes | [No](pi.md#sandbox) | Yes | [No](pi.md#resource-monitoring) |
+| [Pi](pi.md) | `pi` | Yes | [Yes](pi.md#sandbox) | Yes | [No](pi.md#resource-monitoring) |
 | [Antigravity CLI](agy.md) | `agy` | Yes | Yes | [No](agy.md#resource-monitoring) | Yes |
 
 The sections below describe what is the same for every agent. Each agent's page adds only what is specific to it.
@@ -44,7 +44,7 @@ Each agent runs under the account its CLI is logged into. Only Claude Code can s
 
 ## Sandbox
 
-With `SPECULAR_SANDBOX=on`, the agent and every process it starts run in Specular's agent sandbox, which allows writes only to the workspace and to the paths you add. Agents that have to record their own sessions to run are also allowed to write those records, and nothing else in their configuration; the [sandbox guide](../../scripts/launch/sandbox/README.md) lists them for each agent. [Optional sandbox dependencies](../Usage.md#optional-sandbox-dependencies) explains how to install and configure the sandbox.
+With `SPECULAR_SANDBOX=on`, the agent and every process it starts run in Specular's agent sandbox, which allows writes only to the workspace and to the paths you add. Agents that have to record their own sessions to run are also allowed to write those records, and nothing else in their configuration, except that [Pi](pi.md#sandbox) can also write its credentials; the [sandbox guide](../../scripts/launch/sandbox/README.md) lists them for each agent. [Optional sandbox dependencies](../Usage.md#optional-sandbox-dependencies) explains how to install and configure the sandbox.
 
 ## Resource monitoring
 

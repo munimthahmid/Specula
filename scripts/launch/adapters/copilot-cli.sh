@@ -367,6 +367,13 @@ report_failed_cli() {
     "$SPECULAR_SRC" copilot-cli "$1" "$LOG_FILE" || true
 }
 
+# Without JSON output nothing separates Copilot's answer from the rest of what it
+# printed, so all of it is the answer. The event stream saves it otherwise.
+save_plain_answer() {
+  local last_message_file="${LOG_FILE%.log}.last-message.txt"
+  rm -f -- "$last_message_file" && cp -- "$LOG_FILE" "$last_message_file"
+}
+
 if [[ -z "$ACTIVITY_LOG" ]]; then
   set +e
   # SANDBOX_PREFIX is empty unless sandboxed; bash < 4.4 (macOS /bin/bash) treats
@@ -396,6 +403,9 @@ if [[ -z "$ACTIVITY_LOG" ]]; then
   fi
   if (( USAGE_RC != 0 )); then
     exit 1
+  fi
+  if (( COPILOT_RC == 0 )); then
+    save_plain_answer
   fi
   exit "$COPILOT_RC"
 fi
@@ -490,6 +500,9 @@ if (( COPILOT_RC != 0 )); then
 fi
 if (( USAGE_RC != 0 )); then
   exit 1
+fi
+if [[ "$COPILOT_JSON_STREAM" != true ]]; then
+  save_plain_answer
 fi
 if (( STREAM_RC == PLAIN_POLICY_DIAGNOSTIC_RC )); then
   exit 0

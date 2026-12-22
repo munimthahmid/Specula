@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import subprocess
 import tempfile
 import unittest
@@ -15,7 +16,7 @@ from unittest import mock
 from adapters.harness import failing_sink
 
 from specular import progress
-from specular.adapters.utils.event_stream import parse_events, stream_events
+from specular.adapters.utils.event_stream import last_output_path, parse_events, stream_events
 from specular.adapters.utils.text import readable, summary, tool_summary
 
 
@@ -167,6 +168,24 @@ class TestProgressParsing(unittest.TestCase):
                 log.read_text(),
                 "Split word  \n# Heading\n\n- **bold**  \nreading src/main.py\nrepeatrepeat\ntail\n",
             )
+
+    def test_heartbeats_do_not_count_as_agent_output(self) -> None:
+        heartbeat = {"type": "tool_progress", "tool_name": "Bash", "elapsed_time_seconds": 30, "heartbeat": True}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            log = root / "agent.log"
+            last_output = last_output_path(log)
+
+            stream_events("claude-code", root / "agent.activity.jsonl", log, [b'{"type":"user"}\n'])
+            self.assertFalse(last_output.exists())  # only the phase runner creates it
+
+            last_output.touch()
+            os.utime(last_output, (0, 0))
+            stream_events("claude-code", root / "agent.activity.jsonl", log, [json.dumps(heartbeat).encode() + b"\n"])
+            self.assertEqual(last_output.stat().st_mtime, 0)
+
+            stream_events("claude-code", root / "agent.activity.jsonl", log, [b'{"type":"user"}\n'])
+            self.assertGreater(last_output.stat().st_mtime, 0)
 
     def test_opencode_step_cost_does_not_require_token_usage(self) -> None:
         record = {"type": "step_finish", "sessionID": "ses_cost", "part": {"cost": 0.5}}

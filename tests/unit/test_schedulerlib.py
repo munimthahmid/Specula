@@ -657,6 +657,26 @@ class TestRunTask(WorkerBase):
         self.assertEqual((Path(s.log_dir) / "status" / "0").read_text(), "failed\n")
         self.assertEqual(s.sleeps, [])
 
+    def test_task_log_open_error_counts_as_failed(self) -> None:
+        root = self.root()
+        self.seed_repo(root, "team/svc", "bar")
+        s = self.sched()
+        self.task(s, "team/svc|foo/bar|Go|r")
+        s.run_task(0)
+        self.assertRegex(s.lines[-1], r"^FAIL  #1 team/svc  \(launch error: FileNotFoundError: ")
+        self.assertEqual((Path(s.log_dir) / "status" / "0").read_text(), "failed\n")
+        self.assertEqual(s.summary(), 1)
+
+    def test_launch_error_counts_as_failed(self) -> None:
+        root = self.root()
+        self.seed_repo(root, "footest", "bar")
+        s = self.sched()
+        self.task(s, "footest|foo/bar|Go|r")
+        with patch("specular.schedulerlib.subprocess.run", side_effect=OSError(24, "Too many open files")):
+            s.run_task(0)
+        self.assertEqual(s.lines[-1], "FAIL  #1 footest  (launch error: OSError: [Errno 24] Too many open files)")
+        self.assertEqual((Path(s.log_dir) / "status" / "0").read_text(), "failed\n")
+
     def test_transient_retries_then_succeeds(self) -> None:
         root = self.root()
         state = self.tmp() / "n"

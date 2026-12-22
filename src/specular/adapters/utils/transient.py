@@ -19,7 +19,8 @@ TRANSIENT_FAILURE_RC = 74
 # way, so the phase runner resumes this status only a few times.
 AUTH_REFRESH_FAILURE_RC = 72
 # A hung CLI invocation terminated by an adapter watchdog (silent stream stall,
-# hung tool call, or wall ceiling). The phase runner resumes the captured native
+# hung tool call, or wall ceiling) or by the phase runner's silence timeout
+# (no CLI output for --silence-timeout minutes). The phase runner resumes the captured native
 # session up to a small bounded cap, letting the CLI discard stuck background
 # tasks while preserving completed workspace files. Distinct from resume.py's
 # SESSION_CHANGED_RC (79) and RESUME_STATE_ERROR_RC (80).

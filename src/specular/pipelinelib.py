@@ -62,6 +62,7 @@ from specular.adapters.utils.run_lock import inherited_run_lock_fds
 from specular.adapters.utils.sandbox import warn_unsupported as warn_unsandboxed_agents
 from specular.adapters.utils.switches import exit_on_invalid as exit_on_invalid_switches
 from specular.adapters.utils.switches import on as switch_on
+from specular.adapters.utils.transient import STALL_TIMEOUT_RC
 from specular.agent_config import (
     AgentConfigError,
     AgentRouting,
@@ -81,11 +82,13 @@ from specular.output_index import (
 from specular.phaselib import (
     BYOM_PATH_ENV,
     DEFAULT_POLICY_RETRIES,
+    DEFAULT_SILENCE_TIMEOUT,
     DEFAULT_TRANSIENT_RESUMES,
     Workspace,
     _logical_cwd,
     _normalize_artifact_dir,
     _parse_policy_retries,
+    _parse_silence_timeout,
     _parse_transient_resumes,
     _wc_l,
 )
@@ -139,6 +142,21 @@ SPECULAR_ROOT = SCRIPT_DIR.parent.parent
 LAUNCH_DIR = SPECULAR_ROOT / "scripts" / "launch"
 USAGE_SCRIPT = SPECULAR_ROOT / "scripts" / "exp" / "usage.sh"
 PHASE_TERMINATION_GRACE_SECONDS = 3.0
+# A phase stopped at its --phase-time-limit. Next after transient.py's STALL_TIMEOUT_RC (81); not 1,
+# which run_confirm_first_stage takes for an unfinished finding and continues after.
+PHASE_TIME_LIMIT_RC = 82
+# The --phase-time-limit name of the phase each launcher runs; launch_spec_validation.sh --repair is "repair".
+LAUNCHER_PHASES = {
+    "launch_code_analysis.sh": "analyze",
+    "launch_spec_generation.sh": "specgen",
+    "launch_harness_generation.sh": "harness",
+    "launch_spec_validation.sh": "validate",
+    "launch_bug_confirmation.sh": "confirm",
+    "launch_bug_classification.sh": "classify",
+    "launch_review.sh": "review",
+    "launch_single_session.sh": "main",
+    "launch_incremental.sh": "incremental",
+}
 # Skip options that make a fresh-context run start at each phase.
 FRESH_START_SKIPS = {
     "phase1": (),
@@ -202,6 +220,14 @@ Options:
   --max-turns=N          Max agent turns (default: 0 = unlimited)
   --policy-retries=N     Policy-block recovery retries after the initial attempt (default: 40; 0 disables)
   --transient-resumes=N  Transient provider/transport session resumes after the initial attempt (default: 20; 0 disables)
+  --silence-timeout=MIN  Stop an agent that prints nothing for MIN minutes and resume its session,
+                         at most 3 times (default: 70; 0 disables; may change on --run-id)
+  --phase-time-limit=PHASE=MIN[,PHASE=MIN...]
+                         Stop a phase, and the run, when the phase has run for MIN minutes (default: no
+                         limit). Phases: analyze, specgen, harness, validate, confirm, repair, classify,
+                         review; with --orchestration=single-session: main, confirm, classify. The time
+                         starts again each time a phase starts, such as for each repair round. On --run-id,
+                         a new value replaces all earlier limits
   --agent=NAME           Agent adapter to use (default: claude-code; e.g., claude-code, codex, copilot-cli, cursor-cli, kiro-cli, opencode, pi, agy)
   --agent-config=PATH    JSON file selecting an agent/model profile per phase
   --claude-alias=NAME    Claude CLI profile (default: claude)
@@ -417,6 +443,19 @@ def _signal_group(pgid: int, sig: int) -> bool:
     return True
 
 
+def _parse_phase_time_limits(raw: str) -> dict[str, int]:
+    """Parse PHASE=MIN[,PHASE=MIN...]; 0 minutes means no limit, like leaving the phase out."""
+    limits: dict[str, int] = {}
+    for item in raw.split(","):
+        phase, _, minutes = item.partition("=")
+        if not phase or not re.fullmatch(r"[0-9]+", minutes):
+            raise ValueError("must be PHASE=MIN[,PHASE=MIN...] with whole minutes")
+        if phase in limits:
+            raise ValueError(f"names '{phase}' twice")
+        limits[phase] = int(minutes)
+    return limits
+
+
 class Pipeline:
     """Parsed configuration + the phase sequencing of the bash `main`."""
 
@@ -432,6 +471,10 @@ class Pipeline:
         self.transient_resumes = DEFAULT_TRANSIENT_RESUMES
         self._policy_retries_given = False
         self._transient_resumes_given = False
+        self.silence_timeout = DEFAULT_SILENCE_TIMEOUT
+        self._silence_timeout_given = False
+        self.phase_time_limits: dict[str, int] = {}  # phase name -> minutes; 0 or no entry: no limit
+        self._phase_time_limits_given = False
         self.dry_run = False
         self._runtime_stack: contextlib.ExitStack | None = None
         self.skip_analysis = False
@@ -462,6 +505,7 @@ class Pipeline:
         self.resume_notices: list[str] = []
         self.checker = "tlc"
         self._checker_binary: Path | None = None
+        self._checker_env: dict[str, str] = {}
         self._checker_given = False
         self.agent = "claude-code"
         self._agent_given = False
@@ -640,6 +684,25 @@ class Pipeline:
                         f"ERROR: --transient-resumes must be a non-negative integer, got '{raw}'",
                         file=sys.stderr,
                     )
+                    return 1
+            elif arg.startswith("--silence-timeout="):
+                self._silence_timeout_given = True
+                raw = arg.split("=", 1)[1]
+                try:
+                    self.silence_timeout = _parse_silence_timeout(raw)
+                except ValueError:
+                    print(
+                        f"ERROR: --silence-timeout must be a non-negative integer, got '{raw}'",
+                        file=sys.stderr,
+                    )
+                    return 1
+            elif arg.startswith("--phase-time-limit="):
+                self._phase_time_limits_given = True
+                raw = arg.split("=", 1)[1]
+                try:
+                    self.phase_time_limits = _parse_phase_time_limits(raw)
+                except ValueError as exc:
+                    print(f"ERROR: --phase-time-limit {exc}, got '{raw}'", file=sys.stderr)
                     return 1
             elif arg.startswith("--checker="):
                 checker = arg.split("=", 1)[1]
@@ -829,6 +892,12 @@ class Pipeline:
         orchestration_error = self._resolve_orchestration()
         if orchestration_error is not None:
             print(f"ERROR: {orchestration_error}", file=sys.stderr)
+            return 1
+        # An existing run may restore another orchestration, so resolve_run_dir checks an attach.
+        attach = self._run_id_given or (self.isolate and bool(os.environ.get("SPECULAR_RUN_DIR")))
+        limit_error = None if attach else self._phase_time_limit_error()
+        if limit_error is not None:
+            print(f"ERROR: {limit_error}", file=sys.stderr)
             return 1
         return None
 
@@ -1117,6 +1186,14 @@ class Pipeline:
             "review:validation": ("review", "validate"),
         }
 
+    def _phase_time_limit_error(self) -> str | None:
+        """Why a --phase-time-limit names a phase this run does not have, or None."""
+        phases = list(dict.fromkeys(phase for phase, _ in self._route_specs().values()))
+        unknown = [phase for phase in self.phase_time_limits if phase not in phases]
+        if unknown:
+            return f"--phase-time-limit: this run has no phase '{unknown[0]}' (phases: {', '.join(phases)})"
+        return None
+
     @staticmethod
     def _warn_environment_tuning(routing: AgentRouting) -> None:
         """Name the profiles SPECULAR_MODEL / SPECULAR_EFFORT fill in when the profiles mix agents.
@@ -1203,11 +1280,24 @@ class Pipeline:
         if self.dry_run:
             return None
         # GitHub CI computes the cache key before the execution preflight.
-        return runtime.checker_version(self._resolve_checker())
+        binary = self._resolve_checker()
+        version = runtime.checker_version(binary, env=self._checker_env)
+        if self.checker == "irontla" and binary and version:
+            # Distinguish custom builds and execution modes on resume and in incremental CI.
+            try:
+                build = runtime.digest(binary)
+            except OSError:
+                return None
+            gpu = self._checker_env["SPECULAR_IRONTLA_GPU"]
+            flags = self._checker_env["SPECULAR_IRONTLA_FLAGS"]
+            return f"{version} (sha256:{build}, gpu={gpu}, flags={flags})"
+        return version
 
     def _resolve_checker(self) -> Path | None:
         if self.checker != "tlc" and self._checker_binary is None and not self.dry_run:
-            self._checker_binary = runtime.native_checker(self.checker)
+            binary = runtime.native_checker(self.checker)
+            self._checker_env = runtime.native_checker_env(self.checker, binary)
+            self._checker_binary = binary
         return self._checker_binary
 
     def _resume_configuration_document(self) -> dict[str, Any]:
@@ -1230,6 +1320,8 @@ class Pipeline:
             **({"agy_project": resolved_agy_project} if resolved_agy_project is not None else {}),
             "policy_retries": self.policy_retries,
             "transient_resumes": self.transient_resumes,
+            "silence_timeout": self.silence_timeout,
+            "phase_time_limits": self.phase_time_limits,
             "max_parallel": self.max_parallel,
             "max_turns": self.max_turns,
             "confirm_legacy": self.confirm_legacy,
@@ -1444,6 +1536,30 @@ class Pipeline:
                     )
             else:
                 setattr(self, attr, value)
+
+        # Runs saved before this option have none. An attach may change it (resolve_run_dir saves it).
+        stored_silence_timeout = raw.get("silence_timeout", DEFAULT_SILENCE_TIMEOUT)
+        if (
+            not isinstance(stored_silence_timeout, int)
+            or isinstance(stored_silence_timeout, bool)
+            or stored_silence_timeout < 0
+        ):
+            raise resumelib.ResumeError("invalid stored silence_timeout")
+        if not self._silence_timeout_given:
+            self.silence_timeout = stored_silence_timeout
+
+        # Likewise; a value given on attach replaces every stored limit.
+        stored_limits = raw.get("phase_time_limits", {})
+        if not isinstance(stored_limits, dict) or not all(
+            isinstance(minutes, int) and not isinstance(minutes, bool) and minutes >= 0
+            for minutes in stored_limits.values()
+        ):
+            raise resumelib.ResumeError("invalid stored phase_time_limits")
+        if not self._phase_time_limits_given:
+            self.phase_time_limits = stored_limits
+        limit_error = self._phase_time_limit_error()
+        if limit_error is not None:
+            raise resumelib.ResumeError(limit_error)
 
         stored_repair_rounds = raw.get("max_repair_rounds")
         if not isinstance(stored_repair_rounds, str) or re.fullmatch(r"[0-9]+", stored_repair_rounds) is None:
@@ -1812,6 +1928,11 @@ class Pipeline:
             self.run_dir = self.run_storage_root() / self.run_id
 
         run_preexisting = self.run_dir.exists()
+        if not run_preexisting or (attached_ambient and not resumelib.config_path(self.run_dir).exists()):
+            limit_error = self._phase_time_limit_error()
+            if limit_error is not None:
+                print(f"ERROR: {limit_error}", file=sys.stderr)
+                return 1
         if not run_preexisting:
             self._check_runtime()
         locked_here = False
@@ -1890,7 +2011,9 @@ class Pipeline:
                             ) from None
                         # Runs created before checkpoints have no configuration to
                         # restore. The fresh invocation becomes their baseline.
-                        pass
+                        limit_error = self._phase_time_limit_error()
+                        if limit_error is not None:
+                            raise resumelib.ResumeError(limit_error) from None
                     else:
                         self._restore_resume_configuration(stored_configuration, allow_overrides=True)
                         if metadata is not None and metadata.get("ci_init", False) != self.ci_init:
@@ -2015,6 +2138,14 @@ class Pipeline:
             except resumelib.ResumeError as exc:
                 print(f"ERROR: {exc}", file=sys.stderr)
                 return fail()
+        elif self._silence_timeout_given or self._phase_time_limits_given:
+            # Keep the new values for later attaches. Runs from before
+            # resume checkpoints have no configuration to update.
+            with contextlib.suppress(resumelib.ResumeError):
+                configuration = resumelib.load_configuration(self.run_dir)
+                configuration["silence_timeout"] = self.silence_timeout
+                configuration["phase_time_limits"] = self.phase_time_limits
+                resumelib.save_configuration(self.run_dir, configuration)
         if not attached_ambient:
             # runs/latest -> <run-id>; symlink+rename so readers never see a gap
             with contextlib.suppress(OSError):
@@ -2152,6 +2283,8 @@ class Pipeline:
             ),
             "policy_retries": self.policy_retries,
             "transient_resumes": self.transient_resumes,
+            "silence_timeout": self.silence_timeout,
+            "phase_time_limits": self.phase_time_limits,
             "claude_alias": self.claude_alias,
             **({"agy_project": resolved_agy_project} if resolved_agy_project is not None else {}),
             "artifact": self.artifact,
@@ -3641,6 +3774,7 @@ class Pipeline:
             f"--max-turns={self.max_turns}",
             f"--policy-retries={self.policy_retries}",
             f"--transient-resumes={self.transient_resumes}",
+            f"--silence-timeout={self.silence_timeout}",
             f"--agent={selection.agent}",
             f"--claude-alias={self.claude_alias}",
             *self._agy_project_args(selection),
@@ -3656,6 +3790,7 @@ class Pipeline:
         env.pop("SPECULAR_TLC_BINARY", None)
         if self._checker_binary is not None:
             env["SPECULAR_TLC_BINARY"] = str(self._checker_binary)
+            env.update(self._checker_env)
         for key in (RESOURCE_INVOCATION_ENV, RESOURCE_ROOT_ENV, RESOURCE_PHASE_ENV):
             env.pop(key, None)
         if self.keep_original:
@@ -3696,6 +3831,10 @@ class Pipeline:
             env[RESOURCE_INVOCATION_ENV] = self._resource_invocation_id
             env[RESOURCE_PHASE_ENV] = self._resource_phase_key
 
+        phase = "repair" if "--repair" in args else LAUNCHER_PHASES.get(script, "")
+        time_limit = self.phase_time_limits.get(phase)
+        time_limit_deadline = time.monotonic() + time_limit * 60 if time_limit else None
+        time_limit_reached = False
         proc: subprocess.Popen[bytes] | None = None
         received: list[tuple[int, float]] = []
 
@@ -3727,6 +3866,10 @@ class Pipeline:
                     returncode = proc.wait(timeout=0.1)
                     break
                 except subprocess.TimeoutExpired:
+                    if time_limit_deadline is not None and not received and time.monotonic() >= time_limit_deadline:
+                        time_limit_reached = True
+                        log(f"The {phase} phase reached its time limit ({time_limit} min); stopping it")
+                        forward(signal.SIGTERM, None)
                     if received and time.monotonic() >= received[0][1] + PHASE_TERMINATION_GRACE_SECONDS:
                         _signal_group(proc.pid, signal.SIGKILL)
                         returncode = proc.wait()
@@ -3745,6 +3888,10 @@ class Pipeline:
                 with contextlib.suppress(ValueError, OSError):
                     signal.signal(signum, previous)
 
+        if time_limit_reached:
+            log(f"The {phase} phase was stopped at its time limit (--phase-time-limit={phase}={time_limit}).")
+            self._explain_ways_on()
+            raise SystemExit(PHASE_TIME_LIMIT_RC)
         if forwarded_exit is not None:
             raise SystemExit(forwarded_exit)
         if returncode == 0:
@@ -3755,6 +3902,8 @@ class Pipeline:
         code = 128 - returncode if returncode < 0 else returncode
         if code == SESSION_CHANGED_RC:
             self._explain_session_change()
+        elif code == STALL_TIMEOUT_RC:
+            self._explain_stall()
         raise SystemExit(code)
 
     def _attach_command(self) -> str:
@@ -3771,6 +3920,26 @@ class Pipeline:
             )
             check_off = "SPECULAR_RESUME_SESSION_CHECK=off " if switch_on("SPECULAR_RESUME_SESSION_CHECK") else ""
             log(f"  {check_off}{self._attach_command()}")
+        self._explain_fresh_restart("Otherwise restart")
+        log('See "Resuming a Run" in docs/Usage.md.')
+
+    def _explain_stall(self) -> None:
+        """Name the ways on when an agent kept stalling after its automatic resumes."""
+        log(
+            "The agent stalled (no output for the silence timeout, or an adapter watchdog "
+            "stopped it) and its automatic session resumes are used up."
+        )
+        self._explain_ways_on()
+
+    def _explain_ways_on(self) -> None:
+        """Name the command that continues the stopped agent session and, where there is one, the phase restart."""
+        if self.run_id:
+            log("Continue the same agent session:")
+            log(f"  {self._attach_command()}")
+        self._explain_fresh_restart("Or restart")
+        log('See "Resuming a Run" in docs/Usage.md.')
+
+    def _explain_fresh_restart(self, lead: str) -> None:
         skips = FRESH_START_SKIPS.get(self._resource_phase_key or "")
         if (
             self.run_id
@@ -3779,11 +3948,8 @@ class Pipeline:
             and not self.ci_init
             and not self.byom_path
         ):
-            log(
-                "Otherwise restart the phase in a new agent session (files are kept; the agent's conversation is lost):"
-            )
+            log(f"{lead} the phase in a new agent session (files are kept; the agent's conversation is lost):")
             log("  " + " ".join(["specular run", f"--run-id={self.run_id}", "--fresh-context", *skips]))
-        log('See "Resuming a Run" in docs/Usage.md.')
 
     def _resource_names_from_args(self, args: list[str]) -> list[str]:
         known_names = self._index_names()
@@ -3848,6 +4014,7 @@ class Pipeline:
             *self._agy_project_args(selection),
             f"--policy-retries={self.policy_retries}",
             f"--transient-resumes={self.transient_resumes}",
+            f"--silence-timeout={self.silence_timeout}",
             *self._model_effort_args(selection),
             *names,
         ]
@@ -4560,6 +4727,10 @@ class Pipeline:
         print(f"Max turns:    {self.max_turns}")
         print(f"Policy retries: {self.policy_retries}")
         print(f"Transient resumes: {self.transient_resumes}")
+        print(f"Silence timeout: {self.silence_timeout} min")
+        limits = [f"{phase} {minutes} min" for phase, minutes in self.phase_time_limits.items() if minutes]
+        if limits:
+            print(f"Phase time limits: {', '.join(limits)}")
         if self.agent_routing is None and self._restored_routes is None:
             default = self._agent_selection()
             model, effort = self._resolved_run_tuning(default)

@@ -91,7 +91,7 @@ def _scripted_policy_adapter(root: Path, returncodes: list[int]) -> tuple[Path, 
         "  *) rc=99 ;;\n"
         "esac\n"
         'if [ "$rc" -eq 0 ]; then\n'
-        '  printf "%s\\n" "$ADAPTER_SUCCESS_TEXT" > "$log"\n'
+        '  printf "%s\\n" "$ADAPTER_SUCCESS_TEXT" | tee "$log" > "${log%.log}.last-message.txt"\n'
         '  if [ -n "${ADAPTER_OUTPUT_FILE:-}" ]; then\n'
         '    printf "%s\\n" "$ADAPTER_OUTPUT_TEXT" > "$ADAPTER_OUTPUT_FILE"\n'
         "  fi\n"
@@ -181,6 +181,11 @@ from pathlib import Path
 args = dict(arg[2:].split("=", 1) for arg in sys.argv[1:] if arg.startswith("--") and "=" in arg)
 prompt, log, resume = Path(args["prompt-file"]), Path(args["log"]), Path(args["resume-state"])
 capture, work = Path(os.environ["CAPTURE"]), Path(os.environ["SPECULAR_WORK_DIR"])
+
+def answer(text):
+    log.write_text(text)
+    log.with_suffix(".last-message.txt").write_text(text)
+
 stem, fdir = prompt.name.removesuffix(".prompt.md"), prompt.parent
 with (capture / "calls").open("a") as calls:
     calls.write(stem + "\\n")
@@ -214,12 +219,12 @@ if stem.endswith(("_A-issue", "-verdict")):
         log.write_text("interrupted before the provider recorded the request\\n")
         raise SystemExit(int(os.environ.get("ISSUE_FAIL_RC", "75")))
     if stem.endswith("-verdict"):
-        log.write_text(os.environ.get("FIX_LINE", "VERDICT: REPRODUCED") + "\\n")
+        answer(os.environ.get("FIX_LINE", "VERDICT: REPRODUCED") + "\\n")
         raise SystemExit(0)
     if mode != "keep":
         proposal["title"] = "Fixture defect"
         (fdir / "issue.json").write_text(json.dumps(proposal))
-    log.write_text("Updated only the issue proposal.\\n")
+    answer("Updated only the issue proposal.\\n")
     raise SystemExit(0)
 resume.write_text(f"session-{fdir.name}-{stem}\\n")
 (capture / (stem + ".cwd")).write_text(os.getcwd())
@@ -230,7 +235,7 @@ if stem.endswith("_A") and os.environ.get("SKIP_REPRO") != "1":
         (fdir / "issue.json").write_text(json.dumps(proposal))
 verdict = os.environ.get(stem + "_VERDICT", "REPRODUCED")
 line = "判定：已复现" if verdict == "translated" else "VERDICT: " + verdict
-log.write_text(os.environ["EVIDENCE"] + "\\n" + line + "\\n")
+answer(os.environ["EVIDENCE"] + "\\n" + line + "\\n")
 """
 
 
@@ -834,6 +839,41 @@ class TestConfirmConfigCompatibility(ConfirmCase):
         self.assertEqual(run.call_args.kwargs["gate_work_dir"], finding.fdir)
         self.assertEqual(run.call_args.kwargs["cwd"], "/repo-worktree")
         self.assertIsNone(run.call_args.kwargs["codex_profile"])
+
+    def test_claude_work_log_stays_out_of_confirmed_bugs(self) -> None:
+        ws = self.seed("T", [{"id": "MC-1", "source": "model-checking", "title": "t", "summary": "s"}])
+        report = _response("MASKED", "### Impact\nA lease is granted twice.")
+        note = "Let me look at the lease code first."
+
+        def assistant(block: dict[str, Any]) -> dict[str, Any]:
+            return {"type": "assistant", "session_id": "s", "message": {"content": [block]}}
+
+        records = [
+            {"type": "system", "subtype": "init", "session_id": "s"},
+            assistant({"type": "text", "text": note}),
+            assistant({"type": "tool_use", "name": "Bash", "input": {"command": "grep -rn lease src"}}),
+            assistant({"type": "text", "text": report}),
+            {"type": "result", "subtype": "success", "is_error": False, "session_id": "s", "result": report},
+        ]
+        root = Path(self.tmp)
+        (root / "stream.jsonl").write_text("".join(json.dumps(record) + "\n" for record in records))
+        fake_bin = root / "bin"
+        fake_bin.mkdir()
+        (fake_bin / "claude").write_text(f"#!/bin/sh\ncat > /dev/null\ncat '{root}/stream.jsonl'\n")
+        (fake_bin / "claude").chmod(0o755)
+        env = {"PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}", "HOME": str(root)}
+        with mock.patch.dict(os.environ, env):
+            for key in ("SPECULAR_SANDBOX", "CLAUDE_CONFIG_DIR", "CLAUDE_ALIAS"):
+                os.environ.pop(key, None)
+            rc = C.run_parallel_confirmation(self.cfg(ws, "T", adapter=CLAUDE_CODE_ADAPTER))
+        self.assertEqual(rc, 0)
+        published = (ws.work_dir("T") / ".confirmed-bugs.md").read_text()
+        self.assertIn("A lease is granted twice.", published)
+        self.assertNotIn(note, published)
+        self.assertNotIn("grep -rn lease", published)
+        log = (ws.work_dir("T") / "confirmation" / "MC-1" / "turn01_A.log").read_text()
+        self.assertIn(note, log)
+        self.assertIn("grep -rn lease", log)
 
     def test_turn_threads_codex_profile(self) -> None:
         ws = Workspace(["T"])
@@ -1570,7 +1610,7 @@ class TestDriver(ConfirmCase):
             "  turn01_A.prompt.md)\n"
             '    printf x >> "$CAPTURE/a-count"\n'
             '    printf exact-a-session > "$resume"\n'
-            "    printf 'Investigating read-only; need writable checkout.\\nWORKTREE: REQUEST\\n' > \"$log\"\n"
+            '    printf \'Investigating read-only; need writable checkout.\\nWORKTREE: REQUEST\\n\' | tee "$log" > "${log%.log}.last-message.txt"\n'
             "    ;;\n"
             "  turn01_A-worktree.prompt.md)\n"
             '    printf x >> "$CAPTURE/a-wt-count"\n'
@@ -1578,7 +1618,7 @@ class TestDriver(ConfirmCase):
             "    repo=$(sed -n 's/^- Source repo (build\\/run here): //p' \"$prompt\" | head -n 1)\n"
             '    printf \'%s\\n\' "$repo" > "$CAPTURE/repo-path"\n'
             '    printf retained > "$repo/lease-marker"\n'
-            '    printf \'%s\\n\' "$ADAPTER_SUCCESS_TEXT" > "$log"\n'
+            '    printf \'%s\\n\' "$ADAPTER_SUCCESS_TEXT" | tee "$log" > "${log%.log}.last-message.txt"\n'
             "    ;;\n"
             "  turn02_B.prompt.md)\n"
             '    printf x >> "$CAPTURE/b-count"\n'
@@ -1596,7 +1636,7 @@ class TestDriver(ConfirmCase):
             "    test -f cwd-marker\n"
             '    cp "$prompt" "$CAPTURE/b-resume-prompt"\n'
             '    printf passed > "$CAPTURE/resume-check"\n'
-            '    printf \'%s\\n\' "$ADAPTER_SUCCESS_TEXT" > "$log"\n'
+            '    printf \'%s\\n\' "$ADAPTER_SUCCESS_TEXT" | tee "$log" > "${log%.log}.last-message.txt"\n'
             "    ;;\n"
             "  *) exit 97 ;;\n"
             "esac\n"
@@ -1654,7 +1694,7 @@ class TestDriver(ConfirmCase):
             "  turn01_A.prompt.md)\n"
             '    printf x >> "$CAPTURE/a-count"\n'
             '    printf exact-a-session > "$resume"\n'
-            "    printf 'Investigating read-only; need writable checkout.\\nWORKTREE: REQUEST\\n' > \"$log\"\n"
+            '    printf \'Investigating read-only; need writable checkout.\\nWORKTREE: REQUEST\\n\' | tee "$log" > "${log%.log}.last-message.txt"\n'
             "    ;;\n"
             "  turn01_A-worktree.prompt.md)\n"
             '    printf x >> "$CAPTURE/a-wt-count"\n'
@@ -1662,7 +1702,7 @@ class TestDriver(ConfirmCase):
             "    repo=$(sed -n 's/^- Source repo (build\\/run here): //p' \"$prompt\" | head -n 1)\n"
             '    printf \'%s\\n\' "$repo" > "$CAPTURE/repo-path"\n'
             '    printf retained > "$repo/lease-marker"\n'
-            '    printf \'%s\\n\' "$ADAPTER_SUCCESS_TEXT" > "$log"\n'
+            '    printf \'%s\\n\' "$ADAPTER_SUCCESS_TEXT" | tee "$log" > "${log%.log}.last-message.txt"\n'
             "    ;;\n"
             "  turn02_B.prompt.md)\n"
             '    printf x >> "$CAPTURE/b-count"\n'
@@ -1680,7 +1720,7 @@ class TestDriver(ConfirmCase):
             "    test -f cwd-marker\n"
             '    cp "$prompt" "$CAPTURE/b-resume-prompt"\n'
             '    printf passed > "$CAPTURE/resume-check"\n'
-            '    printf \'%s\\n\' "$ADAPTER_SUCCESS_TEXT" > "$log"\n'
+            '    printf \'%s\\n\' "$ADAPTER_SUCCESS_TEXT" | tee "$log" > "${log%.log}.last-message.txt"\n'
             "    ;;\n"
             "  *) exit 97 ;;\n"
             "esac\n"
@@ -1765,11 +1805,11 @@ class TestDriver(ConfirmCase):
             'printf "%s\\n" "$stem" >> "$CAPTURE/calls"\n'
             'fdir="$SPECULAR_WORK_DIR/confirmation/MC-1"\n'
             'case "$stem" in\n'
-            '  turn01_A.prompt.md) printf \'%s\\n\' "$REPRODUCED" > "$log" ;;\n'
-            '  turn02_B.prompt.md) printf \'%s\\n\' "$FALSE_POSITIVE" > "$log" ;;\n'
+            '  turn01_A.prompt.md) printf \'%s\\n\' "$REPRODUCED" | tee "$log" > "${log%.log}.last-message.txt" ;;\n'
+            '  turn02_B.prompt.md) printf \'%s\\n\' "$FALSE_POSITIVE" | tee "$log" > "${log%.log}.last-message.txt" ;;\n'
             "  turn03_A.prompt.md)\n"
             '    cp "$VALID_DRAFT" "$fdir/repair-request.body.md"\n'
-            '    printf \'%s\\n\' "$PENDING_REPAIR" > "$log"\n'
+            '    printf \'%s\\n\' "$PENDING_REPAIR" | tee "$log" > "${log%.log}.last-message.txt"\n'
             "    ;;\n"
             "  turn04_B.prompt.md)\n"
             '    printf x >> "$CAPTURE/b-count"\n'
@@ -1787,7 +1827,7 @@ class TestDriver(ConfirmCase):
             '    cp "$prompt" "$CAPTURE/b-resume-prompt"\n'
             '    cp "$VALID_DRAFT" "$fdir/repair-request.body.md"\n'
             '    printf passed > "$CAPTURE/resume-check"\n'
-            '    printf \'%s\\n\' "$PENDING_REPAIR" > "$log"\n'
+            '    printf \'%s\\n\' "$PENDING_REPAIR" | tee "$log" > "${log%.log}.last-message.txt"\n'
             "    ;;\n"
             "  *) exit 97 ;;\n"
             "esac\n"
@@ -2125,7 +2165,7 @@ class TestDriver(ConfirmCase):
             "  *) exit 99 ;;\n"
             "esac\n"
             'printf \'{"generated_by":"consolidate","findings":[]}\\n\' > "$CANDIDATES"\n'
-            'printf "continued\\n" > "$log"\n'
+            'printf "continued\\n" | tee "$log" > "${log%.log}.last-message.txt"\n'
         )
         adapter.chmod(0o755)
         cfg = self.cfg(ws, "T", adapter=adapter, policy_retries=1)
@@ -2204,7 +2244,7 @@ class TestDriver(ConfirmCase):
             'test "$(cat "$CANDIDATES")" = PARTIAL-CANDIDATES\n'
             'test "$(cat "$resume")" = consolidate-session\n'
             'printf \'{"generated_by":"consolidate","findings":[]}\\n\' > "$CANDIDATES"\n'
-            "printf 'continued\\n' > \"$log\"\n"
+            'printf \'continued\\n\' | tee "$log" > "${log%.log}.last-message.txt"\n'
         )
         adapter.chmod(0o755)
         cfg = self.cfg(ws, "T", adapter=adapter)
@@ -2251,7 +2291,7 @@ class TestDriver(ConfirmCase):
             'test "$(cat "$CANDIDATES")" = PARTIAL-CANDIDATES\n'
             'test "$(cat "$resume")" = consolidate-session\n'
             'printf \'{"generated_by":"consolidate","findings":[]}\\n\' > "$CANDIDATES"\n'
-            'printf "continued\n" > "$log"\n'
+            'printf "continued\n" | tee "$log" > "${log%.log}.last-message.txt"\n'
         )
         adapter.chmod(0o755)
         resumelib.initialize_run(root)
@@ -2423,7 +2463,7 @@ class TestDriver(ConfirmCase):
             '  if [ "$fid" = MC-1 ]; then exit 9; fi\n'
             "  exit 75\n"
             "fi\n"
-            'printf \'%s\\n\' "$FALSE_POSITIVE" > "$log"\n'
+            'printf \'%s\\n\' "$FALSE_POSITIVE" | tee "$log" > "${log%.log}.last-message.txt"\n'
         )
         adapter.chmod(0o755)
         resumelib.initialize_run(root)
@@ -2561,7 +2601,7 @@ class TestDriver(ConfirmCase):
             '  printf "failed\\n" > "$log"\n'
             '  exit "$code"\n'
             "fi\n"
-            'printf \'%s\\n\' "$FALSE_POSITIVE" > "$log"\n'
+            'printf \'%s\\n\' "$FALSE_POSITIVE" | tee "$log" > "${log%.log}.last-message.txt"\n'
         )
         adapter.chmod(0o755)
         resumelib.initialize_run(root)
@@ -3954,6 +3994,32 @@ Check the generation.
         self.assertIn(
             "Reproduced bugs: 1 = 0 NEW + 1 PARTIALLY KNOWN + 0 KNOWN-unfixed + 0 KNOWN-fixed + 0 UNKNOWN", cb
         )
+
+    def test_public_report_says_which_part_of_a_partially_known_bug_is_new(self) -> None:
+        def reports(novelty: str, name: str = "T") -> tuple[str, str]:
+            self._confirmed_bugs(f"- **Novelty**: {novelty}\nVERDICT: REPRODUCED", name)
+            work = Workspace([name]).work_dir(name)
+            view = summary_view.load(work, Path.read_text, None)
+            assert view
+            return (work / "confirmed-bugs.md").read_text(), "\n".join(summary_view.render(view))
+
+        public, summary = reports(
+            "PARTIALLY KNOWN (cite: http://x; known: path A; new: path B of MC-1 <soon> in `Map<K>`)"
+        )
+        self.assertIn(
+            "**Prior report** · [Partly reported](<http://x>)\n\n"
+            "**Already known** · path A\n\n"
+            "**New here** · path B of Bug 1 &lt;soon> in `Map<K>`\n",
+            public,
+        )
+        self.assertNotIn("path A", summary)
+        others = ("PARTIALLY KNOWN (cite: http://x)", "KNOWN (cite: http://x; fix-status: unfixed)", "NEW")
+        for number, novelty in enumerate(others):
+            with self.subTest(novelty=novelty):
+                public, _ = reports(novelty, f"T{number}")
+                self.assertIn("## Bug 1: the bug", public)
+                self.assertNotIn("**Already known**", public)
+                self.assertNotIn("**New here**", public)
 
     def test_partially_known_without_citation_stays_unknown(self) -> None:
         self.assertEqual(C._novelty("- **Novelty**: PARTIALLY KNOWN (known: path A; new: path B)"), "UNKNOWN")
@@ -6524,7 +6590,7 @@ class TestRepoIsolation(ConfirmCase):
             "  turn01_A.prompt.md)\n"
             '    printf x >> "$CAPTURE/a-count"\n'
             '    printf s1 > "$resume"\n'
-            "    printf 'Need writable tree.\\nWORKTREE: REQUEST\\n' > \"$log\"\n"
+            '    printf \'Need writable tree.\\nWORKTREE: REQUEST\\n\' | tee "$log" > "${log%.log}.last-message.txt"\n'
             "    ;;\n"
             "  turn01_A-worktree.prompt.md)\n"
             '    printf x >> "$CAPTURE/wt-count"\n'
@@ -6540,7 +6606,7 @@ class TestRepoIsolation(ConfirmCase):
             '    test "$(cat "$resume")" = s1-wt\n'
             '    repo=$(cat "$CAPTURE/wt-repo")\n'
             '    test -f "$repo/wip-marker"\n'
-            '    printf \'%s\\n\' "$ADAPTER_SUCCESS_TEXT" > "$log"\n'
+            '    printf \'%s\\n\' "$ADAPTER_SUCCESS_TEXT" | tee "$log" > "${log%.log}.last-message.txt"\n'
             "    ;;\n"
             "  *) exit 97 ;;\n"
             "esac\n"
@@ -6947,15 +7013,15 @@ class TestRepoIsolation(ConfirmCase):
             'case "$(basename "$prompt")" in\n'
             "  turn01_A.prompt.md)\n"
             '    printf s1 > "$resume"\n'
-            '    printf "Need writable checkout.\\nWORKTREE: REQUEST\\n" > "$log"\n'
+            '    printf "Need writable checkout.\\nWORKTREE: REQUEST\\n" | tee "$log" > "${log%.log}.last-message.txt"\n'
             "    ;;\n"
             "  turn01_A-worktree.prompt.md)\n"
             '    if [ "$old" = s1 ]; then\n'
             '      printf s1-wt > "$resume"\n'
             "      # REPRODUCED without a reproduction script: the turn is not accepted.\n"
-            '      printf "%s\\n" "$ADAPTER_REPRO_TEXT" > "$log"\n'
+            '      printf "%s\\n" "$ADAPTER_REPRO_TEXT" | tee "$log" > "${log%.log}.last-message.txt"\n'
             "    else\n"
-            '      printf "%s\\n" "$ADAPTER_SUCCESS_TEXT" > "$log"\n'
+            '      printf "%s\\n" "$ADAPTER_SUCCESS_TEXT" | tee "$log" > "${log%.log}.last-message.txt"\n'
             "    fi\n"
             "    ;;\n"
             "  *) exit 97 ;;\n"
@@ -7026,7 +7092,7 @@ class TestRepoIsolation(ConfirmCase):
             '  touch "$CAPTURE/limited"; printf s1 > "$resume"; printf "rate limited\\n" > "$log"; exit 75\n'
             "fi\n"
             'printf s > "$resume"\n'
-            'printf "%s\\n" "$ADAPTER_SUCCESS_TEXT" > "$log"\n'
+            'printf "%s\\n" "$ADAPTER_SUCCESS_TEXT" | tee "$log" > "${log%.log}.last-message.txt"\n'
         )
         adapter.chmod(0o755)
         resumelib.initialize_run(root)
@@ -7126,14 +7192,14 @@ class TestRepoIsolation(ConfirmCase):
             "      exit 75\n"
             "    fi\n"
             '    test "$(cat "$resume")" = s1\n'
-            '    printf "Need writable checkout.\\nWORKTREE: REQUEST\\n" > "$log"\n'
+            '    printf "Need writable checkout.\\nWORKTREE: REQUEST\\n" | tee "$log" > "${log%.log}.last-message.txt"\n'
             "    ;;\n"
             "  turn01_A-worktree.prompt.md)\n"
             '    test "$(cat "$resume")" = s1\n'
             "    repo=$(sed -n 's/^- Source repo (build\\/run here): //p' \"$prompt\" | head -n 1)\n"
             '    printf \'%s\\n\' "$repo" > "$CAPTURE/wt-repo"\n'
             '    printf patched > "$repo/tracked.txt"\n'
-            '    printf \'%s\\n\' "$ADAPTER_SUCCESS_TEXT" > "$log"\n'
+            '    printf \'%s\\n\' "$ADAPTER_SUCCESS_TEXT" | tee "$log" > "${log%.log}.last-message.txt"\n'
             "    ;;\n"
             "  *) exit 97 ;;\n"
             "esac\n"

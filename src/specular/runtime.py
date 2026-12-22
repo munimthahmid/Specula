@@ -15,6 +15,7 @@ import re
 import shutil
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import zipfile
 from collections.abc import Iterator
@@ -480,14 +481,40 @@ def check_agents(agents: set[str]) -> None:
 
 def native_checker(name: str) -> Path:
     """Match the runner's search order in a checkout or installed runtime."""
+    if name == "irontla" and (override := os.environ.get("SPECULAR_IRONTLA_BIN")):
+        path = Path(override).absolute()
+        if not shutil.which(str(path)):
+            raise ValueError(f"SPECULAR_IRONTLA_BIN is not executable: {path}")
+        return path
     bundled = layout.runtime_root(ROOT) / "lib" / name
-    binary = shutil.which(str(bundled)) or shutil.which(name)
+    installed = shutil.which(name, path=sysconfig.get_path("scripts"))
+    binary = shutil.which(str(bundled)) or installed or shutil.which(name)
     if not binary:
         raise ValueError(f"--checker={name} requires {name} on PATH or at {bundled}")
     return Path(binary).absolute()
 
 
-def checker_version(binary: Path | None) -> str | None:
+def native_checker_env(name: str, binary: Path) -> dict[str, str]:
+    """Pin checker settings and companion executables before phases change directory."""
+    if name == "irontla":
+        return {
+            "SPECULAR_IRONTLA_GPU": os.environ.get("SPECULAR_IRONTLA_GPU") or "auto",
+            "SPECULAR_IRONTLA_FLAGS": os.environ.get("SPECULAR_IRONTLA_FLAGS", ""),
+        }
+    if name != "statehound":
+        return {}
+    override = os.environ.get("STATEHOUND_EVERYSTATE")
+    if override:
+        engine = shutil.which(override)
+    else:
+        sibling = binary.resolve().with_name("everystate")
+        engine = shutil.which(str(sibling)) or shutil.which("everystate")
+    if not engine:
+        raise ValueError("Cannot find everystate for Statehound. Set STATEHOUND_EVERYSTATE to its executable.")
+    return {"STATEHOUND_EVERYSTATE": str(Path(engine).absolute())}
+
+
+def checker_version(binary: Path | None, *, env: dict[str, str] | None = None) -> str | None:
     """Read the selected build once per run. Metadata must not block a check."""
     if binary is None:
         try:
@@ -500,6 +527,7 @@ def checker_version(binary: Path | None) -> str | None:
     try:
         output = subprocess.check_output(
             [str(binary), "--version"],
+            env={**os.environ, **env} if env else None,
             cwd=ROOT,
             stdin=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -508,9 +536,14 @@ def checker_version(binary: Path | None) -> str | None:
             timeout=5,
         )
         if output.strip():
-            return output.strip().partition("\n")[0][:200]
+            version = output.strip().partition("\n")[0][:200]
+            if binary.name != "statehound" or re.search(r"sha256:[0-9a-f]{64}", version):
+                return version
     except ERRORS:
         pass
+    if binary.name == "statehound":
+        # A wrapper-only digest cannot distinguish different everystate builds.
+        return None
     # A backend without --version must not share a CI identity with every other build.
     try:
         return "sha256:" + digest(binary)

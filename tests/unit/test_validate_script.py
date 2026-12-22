@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 VALIDATE = REPO_ROOT / "scripts" / "tlc" / "validate.sh"
@@ -72,6 +73,15 @@ class TestValidateScript(unittest.TestCase):
         self.assertIn("1 of 1 trace(s) passed", success.stdout)
         self.assertEqual(failure.returncode, 1, failure.stdout + failure.stderr)
         self.assertIn("0 of 1 trace(s) passed", failure.stdout)
+
+    def test_model_checker_does_not_replace_tlc_for_trace_validation(self) -> None:
+        for backend in ("irontla", "warpspec", "manyan", "statehound", "apalache-mc"):
+            with (
+                self.subTest(backend=backend),
+                patch.dict(os.environ, SPECULAR_TLC_BACKEND=backend, SPECULAR_IRONTLA_BIN="/missing"),
+            ):
+                result = self.run_validator("success-no-progress")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_progress_100_cannot_mask_a_later_tlc_failure(self) -> None:
         result = self.run_validator("fail-after-100")

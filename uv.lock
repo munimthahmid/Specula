@@ -464,6 +464,21 @@ wheels = [
 ]
 
 [[package]]
+name = "manyan"
+version = "0.32.2"
+source = { registry = "https://pypi.org/simple" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/db/bb/5d311d762930d18abd77f66e1bb4fed0a5f65ca8f1e548bf34bba07bf2d1/manyan-0.32.2-py3-none-macosx_11_0_arm64.whl", hash = "sha256:b4c63836eac3bf896fefb3ec0a76189b7d4fc7ca067ad27df4041094f15605e2", size = 1539991, upload-time = "2026-12-20T23:50:55.694Z" },
+    { url = "https://files.pythonhosted.org/packages/2a/be/440e800d41213f63bdb9b86dcb674ebd2ac091647d28961eaf17b966826b/manyan-0.32.2-py3-none-macosx_11_0_x86_64.whl", hash = "sha256:5fa0437238853a33743c81bb8ca3ed367e43292b5e5e2ce03121676e1156f057", size = 1620898, upload-time = "2026-12-20T23:50:57.419Z" },
+    { url = "https://files.pythonhosted.org/packages/9b/27/05640f12cb22f69b70c29fdb58e529b04ee5152f2692fde2ba342396fdea/manyan-0.32.2-py3-none-manylinux_2_17_aarch64.whl", hash = "sha256:080e61b8cba4bf5502eb22f0589e94fad51d8ac712f85784fd0cae9a6c82bfa7", size = 2196379, upload-time = "2026-12-20T23:50:58.881Z" },
+    { url = "https://files.pythonhosted.org/packages/ca/8e/a70bc63677964a7c145522f942131f5b28f094b215be4384f338d454f07f/manyan-0.32.2-py3-none-manylinux_2_17_x86_64.whl", hash = "sha256:af3a9699b34cdd4aad5352691bd598eec9914b879bc591df36ad24ceda4a9956", size = 2186385, upload-time = "2026-12-20T23:51:00.427Z" },
+    { url = "https://files.pythonhosted.org/packages/4a/80/bde6292dac294d2acabe4741958076128691cffc798923be9d1825dd25f0/manyan-0.32.2-py3-none-musllinux_1_2_aarch64.whl", hash = "sha256:02d5ca6bc987e045d1a086b751156d3c8a607b0698e1eca95fecce5095127e07", size = 2224066, upload-time = "2026-12-20T23:51:01.731Z" },
+    { url = "https://files.pythonhosted.org/packages/9f/96/7664f10f41934cfda2da0ec5368bb12f0f0e82cd10c4e5f6f14e7754aaea/manyan-0.32.2-py3-none-musllinux_1_2_x86_64.whl", hash = "sha256:ec01d16a0868422ca71d31a652ee162a83db8e1e99aead3232f9c271cb2f9118", size = 2208787, upload-time = "2026-12-20T23:51:02.961Z" },
+    { url = "https://files.pythonhosted.org/packages/17/d7/43a2ed27b624f239bc5674e7ee61056b84d9e685fa563b19f53fa1d4589f/manyan-0.32.2-py3-none-win_amd64.whl", hash = "sha256:12c5f183089a277de4bab6dbc7dcf2557bcc4543a99dd16a29c92ed529049497", size = 2003911, upload-time = "2026-12-20T23:51:04.376Z" },
+    { url = "https://files.pythonhosted.org/packages/f4/6f/8331ff9cdef5fd237d4568e69e07d112fde616df7a619b0aad56e06d4750/manyan-0.32.2-py3-none-win_arm64.whl", hash = "sha256:29d4826b38afa381f47aa9aa5ab8e1cd8871f7c5dcf4017bfb97289ca5913b81", size = 2003913, upload-time = "2026-12-20T23:51:05.667Z" },
+]
+
+[[package]]
 name = "mcp"
 version = "1.28.1"
 source = { registry = "https://pypi.org/simple" }
@@ -1128,6 +1143,7 @@ name = "specular-cli"
 version = "1.7.1"
 source = { editable = "." }
 dependencies = [
+    { name = "manyan" },
     { name = "tomli", marker = "python_full_version < '3.11'" },
 ]
 
@@ -1144,6 +1160,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "jsonschema", marker = "extra == 'dev'", specifier = ">=4.0.0" },
+    { name = "manyan", specifier = ">=0.32.2" },
     { name = "mcp", marker = "extra == 'dev'", specifier = ">=1.0.0" },
     { name = "mypy", marker = "extra == 'dev'" },
     { name = "pytest", marker = "extra == 'dev'" },

@@ -8,13 +8,17 @@ The workflow has four parts under `references/`: `generation/`, `validation/`, `
 
 ## Preserve Context Across Long CI Runs
 
-Consider `request_context_compaction` when a coherent unit of analysis or repair has reached a stable stopping point, its essential state can be handed off briefly, and there has been substantive progress since the previous compaction. Do not wait for a full context window or compact at every stage by default. Do not interrupt an active derivation or counterexample diagnosis to compact; when repeated attempts make no progress, diagnose the stall rather than using compaction as a reset.
+If Specular provides no compaction tool or command for this session, skip this section.
+
+Consider compaction after a unit of analysis or repair reaches a stable stopping point. Wait for substantial progress since the last compaction. Make sure that the essential information fits in a short handoff. Do not wait for a full context window or compact at every stage. Do not interrupt a derivation or a counterexample diagnosis. If repeated attempts fail, diagnose the problem instead of using compaction to restart.
 
 Before requesting it, update the actual artifacts and write a short `.context-control/ci-context.md` in the working directory. This is run-local working memory, not a reusable baseline result. Preserve current source/model identity, important modeling decisions and evidence paths, key failed approaches and their reasons, valid versus invalidated checks, unresolved counterexamples, pending work, and the next step. Remove repetitive exploration, not uncertain items: retain their unresolved or unverified status. Review that handoff yourself; do not replace it with a copied transcript or a rigid change contract.
 
-Collect outstanding tool results before yielding; native terminal handles may not survive the pause. Keep durable commands/logs for any externally managed work. Call the tool with the handoff path and follow its yield instruction. This is an internal pause, not CI completion: do not finalize reports or emit the CI completion marker. The controller compacts and resumes the same native conversation.
+Collect outstanding tool results before you yield. Native terminal handles can expire during the pause. Keep durable commands and logs for externally managed work. Use the supplied tool or command with the handoff path. Follow the returned yield instruction. Do not finalize reports or emit the CI completion marker during this pause. The controller compacts and resumes the same native conversation.
 
-After continuation, read the handoff first and reopen evidence as needed, not all historical logs. Keep unresolved or invalidated work pending. If the tool is absent, or compaction fails, continue the existing task without repeatedly requesting it. This optional CI capability does not apply to initialization or ordinary one-shot runs and does not change any verification or reproduction requirement below.
+When the session resumes, read the handoff first. Reopen only the evidence you need. Keep unresolved or invalidated work pending. If compaction fails or Specular skips it, continue without another request.
+
+This optional CI capability does not apply to initialization or ordinary one-shot runs. It does not change the verification or reproduction requirements below.
 
 Timing guidance adapted from [SelfCompact](https://arxiv.org/html/2606.23525v2#S3).
 

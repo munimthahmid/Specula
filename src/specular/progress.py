@@ -6,7 +6,7 @@ import contextlib
 import stat
 import subprocess
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from specular.adapters.utils import event_stream
@@ -48,6 +48,8 @@ class RunningAgent:
     transient_attempt: int = 0
     invocation_attempt: int = 1
     resume_state: Path | None = None
+    # Wall-clock start of the silence timeout's clock: launch time until the CLI prints.
+    silence_since: float = field(default_factory=time.time)
     # Policy-recovery step this invocation took ("" outside recovery), its
     # compaction receipt, and whether a policy stop is followed by a retry.
     policy_step: str = ""

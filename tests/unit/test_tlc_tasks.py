@@ -27,6 +27,7 @@ from adapters import harness
 from specular import context_runner, phaselib
 from specular import tlc_resources as resources
 from specular import tlc_tasks as tasks
+from specular.adapters.utils.final_answer import last_message_path
 from specular.adapters.utils.resume import capture_session_id
 
 
@@ -729,15 +730,20 @@ async def test_zero_tlc_deadline_preserves_wrapper_semantics(runtime: wrappers.R
     assert result["tasks"][0]["exit_code"] == 0
 
 
-def test_runtime_registration_is_local_and_preserves_budgets(tmp_path: Path) -> None:
+@pytest.mark.parametrize("backend", ["warpspec", "statehound", "irontla"])
+def test_runtime_registration_is_local_and_preserves_budgets(tmp_path: Path, backend: str) -> None:
     tool = tmp_path / "tools/tlc_tools/.venv/bin"
     tool.mkdir(parents=True)
     (tool / "python").symlink_to(sys.executable)
     env = {
         "SPECULAR_WORK_DIR": str(tmp_path / "work"),
         "SPECULAR_PHASE": "spec_validation",
-        "SPECULAR_TLC_BACKEND": "warpspec",
-        "SPECULAR_TLC_BINARY": "/opt/warpspec",
+        "SPECULAR_TLC_BACKEND": backend,
+        "SPECULAR_TLC_BINARY": f"/opt/{backend}",
+        "STATEHOUND_EVERYSTATE": "/opt/custom engine",
+        "STATEHOUND_HUNTERS": "0",
+        "SPECULAR_IRONTLA_GPU": "off",
+        "SPECULAR_IRONTLA_FLAGS": "--compact",
         "SPECULAR_TLC_MEMORY_LIMIT": "8G",
         "SPECULAR_TLC_WORKER_LIMIT": "4",
         "SPECULAR_PYTHON": "/not/the/tool/python",
@@ -745,8 +751,18 @@ def test_runtime_registration_is_local_and_preserves_budgets(tmp_path: Path) -> 
     }
     tasks.prepare_environment(env, tmp_path / "agent.log", tmp_path)
     saved = json.loads(Path(env["SPECULAR_TLC_TOOL_CONFIG"]).read_text())["mcpServers"]["specular_tlc"]
-    assert saved["env"]["SPECULAR_TLC_BACKEND"] == "warpspec"
-    assert saved["env"]["SPECULAR_TLC_BINARY"] == "/opt/warpspec"
+    assert saved["env"]["SPECULAR_TLC_BACKEND"] == backend
+    assert saved["env"]["SPECULAR_TLC_BINARY"] == f"/opt/{backend}"
+    if backend == "statehound":
+        assert saved["env"]["STATEHOUND_EVERYSTATE"] == "/opt/custom engine"
+        assert saved["env"]["STATEHOUND_HUNTERS"] == "0"
+    else:
+        assert "STATEHOUND_EVERYSTATE" not in saved["env"]
+    if backend == "irontla":
+        assert saved["env"]["SPECULAR_IRONTLA_GPU"] == "off"
+        assert saved["env"]["SPECULAR_IRONTLA_FLAGS"] == "--compact"
+    else:
+        assert "SPECULAR_IRONTLA_GPU" not in saved["env"]
     assert saved["env"]["SPECULAR_TLC_MEMORY_LIMIT"] == "8G"
     assert saved["env"]["SPECULAR_TLC_WORKER_LIMIT"] == "4"
     assert saved["env"]["SPECULAR_PYTHON"] == saved["command"] == str(tool / "python")
@@ -809,7 +825,7 @@ def test_blocking_phase_registers_tools_automatically(
         " assert not _lock_is_held(Path(previous.read_text()))\n"
         f"elif {retry!r}:\n"
         " previous.write_text(str(lock)); sys.exit(74)\n"
-        f"Path({str(log)!r}).write_text('tools available')\n"
+        f"Path({str(last_message_path(log))!r}).write_text('tools available')\n"
     )
     adapter.chmod(0o755)
     rc, text = phaselib.run_agent_blocking(

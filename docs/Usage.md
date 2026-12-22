@@ -158,7 +158,7 @@ export SPECULAR_SANDBOX_EXTRA_WRITE="/path/to/source:$HOME/.cache"
 specular run --artifact=/path/to/source "name|owner/repository|language|reference"
 ```
 
-The sandbox is a guardrail, not a security boundary: its default policy restricts writes but leaves reads and network access open. Kiro CLI and Pi do not run in it; they print a warning and run without it. The first sandboxed run copies the default policy to `~/.specular/sandbox.json` unless a policy already exists there or in `.specular/sandbox.json` in the launch directory. Read the [sandbox guide](../scripts/launch/sandbox/README.md) before enabling it or tightening the policy.
+The sandbox is a guardrail, not a security boundary: its default policy restricts writes but leaves reads and network access open. Kiro CLI does not run in it; it prints a warning and runs without it. The first sandboxed run copies the default policy to `~/.specular/sandbox.json` unless a policy already exists there or in `.specular/sandbox.json` in the launch directory. Read the [sandbox guide](../scripts/launch/sandbox/README.md) before enabling it or tightening the policy.
 
 ### First run
 
@@ -356,6 +356,10 @@ To run a `codex` profile on another provider's LLM, see [Use other model provide
 
 ### Models tested by the Specular team
 
+> [!WARNING]
+> For your first run, choose a combination from **Reliable in our testing** and use high reasoning effort.
+> Weaker models can miss bugs.
+
 We have tested the following agent and model combinations. These observations summarize our own runs and are not guarantees for every target or configuration.
 
 - **Reliable in our testing:** Claude Code with Claude Opus 5.5 or Fable 5.2, and Codex with GPT-6-Astra or GPT-6.1-Sol. These combinations reliably completed the full Specular workflow, followed instructions consistently throughout, and produced almost no false positives in our runs.
@@ -419,6 +423,20 @@ specular run --tlc-memory-limit=64G ...
 
 The budget covers TLC heap and direct memory only, so leave headroom for the OS and other JVM memory. For an individual phase or an interactive agent session, use `SPECULAR_TLC_MEMORY_LIMIT=64G`. TLC workers are not limited by default; `--tlc-worker-limit=N` sets a total for the run.
 
+### Manyan
+
+[Manyan](https://github.com/soasme/manyan) is a native TLA+ model checker. Specular installs it as a dependency, so there is nothing more to set up:
+
+```bash
+specular run mysys --artifact=/path/to/repo --checker=manyan
+```
+
+To use another build, put `manyan` in `lib/` under the [tool directory](#tool-and-data-directories). Specular checks `lib/` first, then its own Python environment, then `PATH`.
+
+The run uses `manyan` for model checks and simulation, including those launched through the TLC task tools. Resuming a run keeps its checker. Start a new run to switch checkers. Implementation trace validation still uses TLC. If Manyan is missing or rejects a check, Specular reports the error without switching engines.
+
+`-m` and `-M` reserve their sum against the shared budget (1G each by default). They do not cap native memory use, so increase the reservation for larger models before running checks concurrently. Checkpoints default to off, and `-C` cannot be combined with checkpointing (`-k 0`). The `-A` flag requires TLC. Specular passes `-allow-io` and the CommunityModules jar to Manyan, as it does to TLC.
+
 ### Apalache
 
 [Apalache](https://apalache-mc.org/docs/apalache/running.html) uses a solver to check executions up to a fixed number of steps. Install the [distribution](https://github.com/apalache-mc/apalache/releases) and put its `bin/` directory on `PATH` (tested with 0.63.0 and Java 21). The spec must pass Apalache’s [type checker](https://apalache-mc.org/docs/apalache/typechecker-snowcat.html).
@@ -448,6 +466,41 @@ The run uses `warpspec tlc` for model checks, including those launched through t
 For WarpSpec, `-m` and `-M` reserve their sum against the shared budget (1G each by default). They do not cap native memory use. Increase the reservation for larger models before running checks concurrently. Checkpoints default to off. The `-A` flag requires TLC.
 
 With `-C`, inspect the log even after a successful exit. WarpSpec can report one representative trace for many violations of the same invariant. Omit `-C` when requesting a JSON counterexample (`-j`), simulation (`-S`), or checkpointing.
+
+### Statehound
+
+[Statehound](https://github.com/allthingssecurity/statehound) is an experimental backend for model checking and simulation. Install Statehound 0.4.2 or later and its `everystate` engine on `PATH` or together in `lib/` under the [tool directory](#tool-and-data-directories). Specular looks for `everystate` beside `statehound` first, then on `PATH`. Set `STATEHOUND_EVERYSTATE` to select a different executable.
+
+```bash
+specular run mysys --artifact=/path/to/repo --checker=statehound
+```
+
+Resuming a run keeps its checker. Implementation trace validation still uses TLC. Specular disables Statehound's local result cache. CI uses the engine SHA-256 recorded in `run.json` to distinguish builds that report the same version.
+
+Statehound can run guided searches (hunters) alongside the exhaustive search. Each hunter counts as one worker. Set `STATEHOUND_HUNTERS` to choose the count or `0` to disable hunters.
+
+- `-w auto` reserves one worker per CPU, including up to two hunters by default. Specular reduces the hunter count as needed to leave at least one worker for exhaustive search, even if you set the count explicitly.
+- `-w N` reserves N search workers plus the hunters. By default, `-w 1` reserves two workers in total and `-w 4` reserves six.
+- JSON traces (`-j`) and simulation (`-S`) use only search workers.
+
+`-m` and `-M` reserve their sum against the shared budget (1G each by default). They do not cap native memory use. Omit `-C` and `-A` and leave checkpoints off (`-k 0`).
+
+### IronTLA
+
+[IronTLA](https://github.com/miolini/irontla) is an experimental native backend for model checking and simulation. Install `irontla` on `PATH` or in `lib/` under the [tool directory](#tool-and-data-directories). From a Specular checkout or the tool directory, the installer verifies the release checksum and runs a version check before replacing the executable.
+
+```bash
+./scripts/tlc/install_irontla.sh --version v1.0.8
+specular run mysys --artifact=/path/to/repo --checker=irontla
+```
+
+Omit `--version` for the latest release. Set `SPECULAR_IRONTLA_BIN` to use a specific executable. The run and its TLC task tools use the same binary. Implementation trace validation still uses TLC.
+
+**Use TLC to check invariants at constraint boundaries.** IronTLA 1.0.8 skips successors excluded by `CONSTRAINT` or `ACTION_CONSTRAINT` before it checks invariants. TLC checks those successors before it stops exploring that path. An IronTLA run can therefore pass while TLC reports a violation.
+
+IronTLA selects CPU or GPU automatically. Set `SPECULAR_IRONTLA_GPU=off` for CPU only or `on` to require a GPU. Use CPU mode for simulation (`-S`), continuation (`-C`) and depth limits (`-d`). `SPECULAR_IRONTLA_FLAGS` accepts space-separated tuning options `--compact`, `--fp128`, `--no-dense-bitmap`, `--aot-cpu` and `--no-aot`.
+
+Use TLC for JSON counterexamples (`-j`), simulation files (`-f`), periodic checkpoints (`-k` other than 0) or action composition (`-A`). Memory settings `-m` and `-M` reserve their sum against the shared budget (1G each by default). They do not cap native memory use.
 
 ## Resuming a Run
 
@@ -544,6 +597,8 @@ specular run [options] "name|owner/repository|language|reference"
 | `--max-turns=N` | Set Copilot's autopilot continuation limit; ignored by other agents |
 | `--policy-retries=N` | Set provider-policy recovery retries for each phase agent or confirmation turn (default `40`; `0` disables recovery) |
 | `--transient-resumes=N` | Set session resumes after temporary provider or transport failures (default `20`; `0` disables recovery) |
+| `--silence-timeout=MIN` | Stop an agent that prints nothing for `MIN` minutes and resume its session, at most 3 times, but not while a TLC task it started is running (default `70`; `0` disables; `--run-id` may change it) |
+| `--phase-time-limit=PHASE=MIN,...` | Stop the run when a phase has run for `MIN` minutes, for example `harness=120,validate=600`; phases left out have no limit. The time starts again each time the phase starts, such as for each repair round. It includes model checking and rate-limit waits during the phase, and all targets of the run share it. Phase names are those of the [hybrid agent configuration](#hybrid-agent-configuration), plus `incremental` for incremental CI; `validate` does not cover `repair`. With `--run-id`, a new value replaces all earlier limits |
 | `--enable-reviews` | Enable reviews between steps |
 | `--legacy-confirm` | Use one confirmation agent instead of per-finding agents |
 | `--confirm-first=MODE` | Confirm the code-analysis bug candidates before modeling; see [Confirm bugs during code analysis](#confirm-bugs-during-code-analysis) |

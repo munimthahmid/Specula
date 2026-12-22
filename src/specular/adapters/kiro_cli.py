@@ -46,42 +46,63 @@ HELP = __doc__
 # still attempted; the adapter only warns.
 MIN_TESTED_VERSION = "3.7.1"
 _VERSION_RE = re.compile(r"^\s*kiro-cli\s+(\d+)\.(\d+)\.(\d+)\b")
+_COMPACTION_GUIDANCE = (
+    "To request optional context compaction, use this command:\n"
+    '"$SPECULAR_CONTEXT_PYTHON" "$SPECULAR_ROOT/tools/context_control/request.py" "<handoff-path>"\n'
+    "Replace <handoff-path> with the path to your saved Markdown handoff. Follow the returned yield instruction."
+)
 
 
-def _warn_if_untested_version(executable: str) -> None:
+def supports_compaction(executable: str = "kiro-cli", *, warn_untested: bool = False) -> bool:
+    """Only Kiro 3.12+ disables configured MCP servers in an untrusted ACP workspace."""
     try:
         result = subprocess.run([executable, "--version"], capture_output=True, text=True, timeout=15, check=False)
     except (OSError, subprocess.TimeoutExpired):
-        return  # a missing/hung CLI is reported by the real launch
+        return False  # a missing/hung CLI is reported by the real launch
     match = _VERSION_RE.search(result.stdout)
     minimum = _VERSION_RE.match(f"kiro-cli {MIN_TESTED_VERSION}")
-    if match is None or minimum is None:
-        return
-    if tuple(map(int, match.groups())) < tuple(map(int, minimum.groups())):
+    if result.returncode or match is None or minimum is None:
+        return False
+    version = tuple(map(int, match.groups()))
+    if warn_untested and version < tuple(map(int, minimum.groups())):
         print(
             f"kiro-cli adapter: Kiro CLI {match.group(0)} is older than the oldest tested version "
             f"{MIN_TESTED_VERSION}; continuing",
             file=sys.stderr,
         )
+    return version >= (3, 12, 0)
 
 
-def _stage_prompt(options: AdapterOptions) -> AdapterOptions:
-    """Prepend the pinned rules to the stdin prompt unless the prompt already holds them.
+def _stage_prompt(options: AdapterOptions, *, can_compact: bool) -> AdapterOptions:
+    """Prepend pinned rules and the optional shell bridge instructions to the prompt.
 
     Kiro takes its system prompt from an agent configuration, which Specular
     must not write into the analyzed workspace or the user's Kiro settings.
     """
-    if options.system_prompt_file is None:
+    context_control = (
+        can_compact
+        and os.environ.get("SPECULAR_PHASE") in {"incremental", "main"}
+        and os.environ.get("SPECULAR_CONTEXT_REQUEST")
+        and os.environ.get("SPECULAR_CONTEXT_PYTHON")
+        and os.environ.get("SPECULAR_ROOT")
+    )
+    if options.system_prompt_file is None and not context_control:
         return options
-    system_text = options.system_prompt_file.read_text(encoding="utf-8", errors="replace").strip()
     prompt_text = options.prompt_path.read_text(encoding="utf-8", errors="replace")
-    if not system_text or system_text in prompt_text:
+    prefix = []
+    if options.system_prompt_file is not None:
+        system_text = options.system_prompt_file.read_text(encoding="utf-8", errors="replace").strip()
+        if system_text and system_text not in prompt_text:
+            prefix.append(system_text)
+    if context_control and _COMPACTION_GUIDANCE not in prompt_text:
+        prefix.append(_COMPACTION_GUIDANCE)
+    if not prefix:
         return options
     fd, raw_path = tempfile.mkstemp(prefix="specular-kiro-cli-stdin-", suffix=".txt", text=True)
     staged = Path(raw_path)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            stream.write(f"{system_text}\n\n---\n\n{prompt_text}")
+            stream.write("\n\n---\n\n".join([*prefix, prompt_text]))
     except BaseException:
         staged.unlink(missing_ok=True)
         raise
@@ -117,7 +138,7 @@ def main(argv: list[str]) -> int:
         return 1
 
     executable = "kiro-cli"
-    _warn_if_untested_version(executable)
+    can_compact = supports_compaction(executable, warn_untested=True)
 
     # --v3: the engine whose stream-json carries runError details; headless runs
     #   otherwise pick an engine from the other flags. stream-json implies --no-interactive.
@@ -143,7 +164,7 @@ def main(argv: list[str]) -> int:
         command += ["--effort", options.effort]
 
     try:
-        stream_options = _stage_prompt(options)
+        stream_options = _stage_prompt(options, can_compact=can_compact)
     except OSError as exc:
         options.cleanup()
         print(f"kiro-cli adapter: failed to stage prompt: {exc}", file=sys.stderr)

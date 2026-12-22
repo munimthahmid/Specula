@@ -97,6 +97,11 @@ class RunModelCheckTests(unittest.TestCase):
             "FAKE_JAVA_EXIT",
             "FAKE_JAVA_PID",
             "SPECULAR_TLC_AUTO_WORKERS",
+            "STATEHOUND_EVERYSTATE",
+            "STATEHOUND_HUNTERS",
+            "SPECULAR_IRONTLA_BIN",
+            "SPECULAR_IRONTLA_GPU",
+            "SPECULAR_IRONTLA_FLAGS",
         ):
             env.pop(name, None)
         env.update(
@@ -504,6 +509,105 @@ sys.exit(12)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.java_log.read_text().splitlines()[0], "tlc")
 
+    def fake_statehound(self) -> Path:
+        """A statehound that records its arguments and the hunter count it was given."""
+        seen = self.root / "hunters.seen"
+        checker = self.bin / "statehound"
+        checker.write_text(
+            "#!/bin/sh\n"
+            f'printf \'%s\\n\' "$@" > "{self.java_log}"\n'
+            f'printf \'%s\\n\' "${{STATEHOUND_HUNTERS-unset}}" > "{seen}"\n'
+            f'printf \'%s\\n\' "$STATEHOUND_CACHE" > "{self.root / "cache.seen"}"\n'
+            'exit "${FAKE_JAVA_EXIT:-0}"\n'
+        )
+        checker.chmod(0o755)
+        return seen
+
+    def test_statehound_uses_tlc_flags_without_java(self) -> None:
+        (self.root / "lib/tla2tools.jar").unlink()
+        seen = self.fake_statehound()
+        env = self.env(SPECULAR_TLC_BACKEND="statehound", FAKE_JAVA_EXIT="12")
+        result = self.run_wrapper(env, "statehound.log", "-w", "4", "-j", "my trace.json")
+        self.assertEqual(result.returncode, 12, result.stdout + result.stderr)
+        self.assertIn("Statehound Model Checking Mode", result.stdout)
+        argv = self.java_log.read_text().splitlines()
+        self.assertEqual(argv[:3], ["-config", str(self.config), str(self.spec)])
+        self.assertEqual(argv[argv.index("-workers") + 1], "4")
+        self.assertIn("-deadlock", argv)
+        self.assertNotIn("-checkpoint", argv)
+        self.assertEqual(argv[argv.index("-dumpTrace") + 1 :][:2], ["json", "my trace.json"])
+        # A JSON trace turns the hunters off, so only the search workers are reserved.
+        self.assertEqual(seen.read_text().strip(), "0")
+        self.assertIn("this request workers: 4 ", result.stdout)
+
+    def test_statehound_reserves_workers_for_its_hunters(self) -> None:
+        seen = self.fake_statehound()
+        for workers, hunters in (("1", "1"), ("4", "2")):
+            result = self.run_wrapper(self.env(SPECULAR_TLC_BACKEND="statehound"), "hunt.log", "-w", workers)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            argv = self.java_log.read_text().splitlines()
+            self.assertEqual(argv[argv.index("-workers") + 1], workers)
+            self.assertEqual(seen.read_text().strip(), hunters)
+            self.assertIn(f"this request workers: {int(workers) + int(hunters)} ", result.stdout)
+
+        # A count set by the user is reserved as given; simulation runs no hunters.
+        own = self.env(SPECULAR_TLC_BACKEND="statehound", STATEHOUND_HUNTERS="3")
+        result = self.run_wrapper(own, "own.log", "-w", "2")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(seen.read_text().strip(), "3")
+        self.assertIn("this request workers: 5 ", result.stdout)
+        result = self.run_wrapper(own, "sim.log", "-w", "2", "-S")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(seen.read_text().strip(), "0")
+        self.assertIn("this request workers: 2 ", result.stdout)
+
+        bad = self.run_wrapper(self.env(SPECULAR_TLC_BACKEND="statehound", STATEHOUND_HUNTERS="two"), "bad.log")
+        self.assertEqual(bad.returncode, 1)
+        self.assertIn("STATEHOUND_HUNTERS", bad.stdout)
+
+    def test_statehound_auto_leaves_at_least_one_search_worker(self) -> None:
+        seen = self.fake_statehound()
+        nproc = self.bin / "nproc"
+        for cpus, requested, hunters in ((1, "", 0), (2, "", 1), (6, "", 2), (3, "5", 2), (2, "0", 0)):
+            with self.subTest(cpus=cpus, requested=requested):
+                nproc.write_text(f"#!/bin/sh\necho {cpus}\n")
+                nproc.chmod(0o755)
+                env = self.env(SPECULAR_TLC_BACKEND="statehound", STATEHOUND_HUNTERS=requested)
+                result = self.run_wrapper(env, "auto.log")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                argv = self.java_log.read_text().splitlines()
+                self.assertEqual(argv[argv.index("-workers") + 1], str(cpus - hunters))
+                self.assertEqual(seen.read_text().strip(), str(hunters))
+                self.assertIn(f"this request workers: {cpus} ", result.stdout)
+
+    def test_statehound_counts_hunters_before_admission(self) -> None:
+        seen = self.fake_statehound()
+        env = self.env(SPECULAR_TLC_BACKEND="statehound", SPECULAR_TLC_WORKER_LIMIT="4")
+        denied = self.run_wrapper(env, "denied.log", "-w", "4")
+        self.assertEqual(denied.returncode, 2, denied.stdout + denied.stderr)
+        self.assertIn("aggregate workers would be 6, above 4", denied.stdout)
+        self.assertFalse(seen.exists())
+        accepted = self.run_wrapper(env, "accepted.log", "-w", "2")
+        self.assertEqual(accepted.returncode, 0, accepted.stdout + accepted.stderr)
+        self.assertEqual(seen.read_text().strip(), "2")
+
+    def test_statehound_disables_local_cache_across_engine_builds(self) -> None:
+        self.fake_statehound()
+        env = self.env(SPECULAR_TLC_BACKEND="statehound", STATEHOUND_CACHE="shared")
+        result = self.run_wrapper(env, "cache.log", "-w", "1")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((self.root / "cache.seen").read_text().strip(), "off")
+
+    def test_statehound_rejects_continue_checkpoints_and_jvm_options(self) -> None:
+        self.fake_statehound()
+        self.java_log.unlink(missing_ok=True)
+        env = self.env(SPECULAR_TLC_BACKEND="statehound")
+        for options in (("-C",), ("-k", "1"), ("-k", "-1"), ("-k", "bad"), ("-A",)):
+            result = self.run_wrapper(env, "options.log", *options)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn(options[0], result.stdout)
+        self.assertFalse(self.java_log.exists())
+
     def test_preflight_selected_binary_cannot_fall_back_to_another_checker(self) -> None:
         pinned = self.root / "selected warpspec"
         shutil.copy2(self.bin / "java", pinned)
@@ -516,6 +620,103 @@ sys.exit(12)
         missing = self.run_wrapper(env, "missing.log")
         self.assertEqual(missing.returncode, 1)
         self.assertIn(str(pinned), missing.stdout)
+
+    def test_irontla_runs_without_java_and_reserves_the_search_workers(self) -> None:
+        (self.root / "lib/tla2tools.jar").unlink()
+        (self.bin / "java").rename(self.root / "lib/irontla")
+        nproc = self.bin / "nproc"
+        nproc.write_text("#!/bin/sh\necho 3\n")
+        nproc.chmod(0o755)
+        env = self.env(SPECULAR_TLC_BACKEND="irontla", FAKE_JAVA_EXIT="12")
+        result = self.run_wrapper(env, "iron.log", "-C")
+        self.assertEqual(result.returncode, 12, result.stdout + result.stderr)
+        self.assertIn("this request workers: 3 (auto)", result.stdout)
+        self.assertIn("this request: 2 GiB", result.stdout)
+        argv = self.java_log.read_text().splitlines()
+        self.assertEqual(argv[:5], ["-config", str(self.config), str(self.spec), "-workers", "3"])
+        self.assertIn("-deadlock", argv)
+        self.assertIn("-continue", argv)
+        self.assertNotIn("-checkpoint", argv)
+
+    def test_irontla_uses_the_pinned_binary_and_forwards_options(self) -> None:
+        pinned = self.root / "selected checker"
+        (self.bin / "java").rename(pinned)
+        env = self.env(
+            SPECULAR_TLC_BACKEND="irontla",
+            SPECULAR_TLC_BINARY=str(pinned),
+            SPECULAR_IRONTLA_BIN="/stale",
+            SPECULAR_IRONTLA_GPU="off",
+            SPECULAR_IRONTLA_FLAGS="--compact --no-aot",
+        )
+        result = self.run_wrapper(env, "sim.log", "-w", "2", "-S", "-n", "3", "-p", "5")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        argv = self.java_log.read_text().splitlines()
+        self.assertEqual(argv[:3], ["--no-gpu", "--compact", "--no-aot"])
+        self.assertEqual(argv[argv.index("-simulate") + 1], "num=3")
+        self.assertEqual(argv[argv.index("-depth") + 1], "5")
+
+        direct = self.env(
+            SPECULAR_TLC_BACKEND="irontla", SPECULAR_IRONTLA_BIN="../selected checker", SPECULAR_IRONTLA_GPU="on"
+        )
+        result = self.run_wrapper(direct, "gpu.log", "-D")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        argv = self.java_log.read_text().splitlines()
+        self.assertEqual(argv[0], "--gpu")
+        self.assertNotIn("-deadlock", argv)
+
+    def test_irontla_warns_when_constraints_can_hide_invariant_violations(self) -> None:
+        (self.bin / "java").rename(self.root / "lib/irontla")
+        env = self.env(SPECULAR_TLC_BACKEND="irontla")
+        for keyword in ("CONSTRAINT", "ACTION_CONSTRAINTS"):
+            self.config.write_text(f"INIT Init NEXT Next {keyword} Limit INVARIANT Safe\n")
+            result = self.run_wrapper(env, "bounded.log")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("can miss invariant violations", result.stdout)
+            self.assertIn("within the constraints", result.stdout)
+        self.config.write_text('\\* CONSTRAINT Limit\nCONSTANT Label = "CONSTRAINT"\nSPECIFICATION Spec\n')
+        result = self.run_wrapper(env, "plain.log", "-d", "5")
+        self.assertNotIn("can miss invariant violations", result.stdout)
+        self.assertIn("up to depth 5", result.stdout)
+
+    def test_irontla_rejects_unsupported_options_before_launch(self) -> None:
+        (self.bin / "java").rename(self.root / "lib/irontla")
+        for flags, settings, message in (
+            (["-j", "trace.json"], {}, "-j"),
+            (["-S", "-f", "trace"], {}, "-f"),
+            (["-k", "1"], {}, "-k"),
+            (["-A"], {}, "-A"),
+            ([], {"SPECULAR_IRONTLA_BIN": "/nonexistent/irontla"}, "irontla"),
+            ([], {"SPECULAR_IRONTLA_GPU": "bad"}, "SPECULAR_IRONTLA_GPU"),
+            (["-S"], {"SPECULAR_IRONTLA_GPU": "on"}, "-S"),
+            ([], {"SPECULAR_IRONTLA_FLAGS": "--version"}, "SPECULAR_IRONTLA_FLAGS"),
+            ([], {"SPECULAR_IRONTLA_FLAGS": "--gpu-report"}, "SPECULAR_IRONTLA_FLAGS"),
+            ([], {"SPECULAR_IRONTLA_FLAGS": "-workers 10"}, "SPECULAR_IRONTLA_FLAGS"),
+        ):
+            with self.subTest(flags=flags, settings=settings):
+                self.java_log.unlink(missing_ok=True)
+                result = self.run_wrapper(self.env(SPECULAR_TLC_BACKEND="irontla", **settings), "bad.log", *flags)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn(message, result.stdout)
+                self.assertFalse(self.java_log.exists())
+
+    def test_manyan_takes_tlc_flags_and_the_community_modules_jar(self) -> None:
+        (self.root / "lib/tla2tools.jar").unlink()
+        shutil.copy2(self.bin / "java", self.bin / "manyan")
+        modules = self.root / "lib/CommunityModules-deps.jar"
+        modules.touch()
+        env = self.env(SPECULAR_TLC_BACKEND="manyan")
+        result = self.run_wrapper(env, "manyan.log", "-C", "-j", "trace.json")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("this request: 2 GiB", result.stdout)
+        argv = self.java_log.read_text().splitlines()
+        self.assertEqual(argv[0], "-allow-io")
+        self.assertIn("-continue", argv)
+        self.assertNotIn("-checkpoint", argv)
+        self.assertEqual(argv[argv.index("-dumpTrace") + 1 :][:2], ["json", "trace.json"])
+        self.assertIn(f"-DTLA-Library={modules}", argv)
+        rejected = self.run_wrapper(env, "checkpoint.log", "-C", "-k", "10")
+        self.assertEqual(rejected.returncode, 1)
+        self.assertIn("-k 0", rejected.stdout)
 
     def test_unknown_backend_fails_before_starting_tlc(self) -> None:
         for name in ("invalid", "../run_model_check"):

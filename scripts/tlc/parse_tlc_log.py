@@ -103,11 +103,6 @@ def print_state_diffs(states: list[tuple[str, list[str]]]) -> None:
 
         prev_terms = curr_terms
 
-        if state_id == "65":
-            print("LINES")
-            print("\n".join(lines))
-            break
-
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Condense TLC log into warnings/errors and per-state diffs.")

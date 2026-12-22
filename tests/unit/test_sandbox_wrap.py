@@ -118,17 +118,17 @@ class UnsupportedAgentWarningTests(unittest.TestCase):
         return stderr.getvalue()
 
     def test_each_unsupported_agent_is_warned_once(self) -> None:
-        lines = self._warnings("on", ["pi", "claude-code", "kiro-cli", "pi"]).splitlines()
+        lines = self._warnings("on", ["kiro-cli", "claude-code", "unknown", "kiro-cli"]).splitlines()
         self.assertEqual(len(lines), 2)
         self.assertIn("agent 'kiro-cli' does not support the sandbox; running it without the sandbox", lines[0])
-        self.assertIn("agent 'pi'", lines[1])
+        self.assertIn("agent 'unknown'", lines[1])
 
     def test_supported_agents_or_sandbox_off_are_silent(self) -> None:
         self.assertEqual(
-            self._warnings("on", ["agy", "claude-code", "codex", "copilot-cli", "cursor-cli", "opencode"]), ""
+            self._warnings("on", ["agy", "claude-code", "codex", "copilot-cli", "cursor-cli", "opencode", "pi"]), ""
         )
-        self.assertEqual(self._warnings(None, ["pi"]), "")
-        self.assertEqual(self._warnings("off", ["pi"]), "")
+        self.assertEqual(self._warnings(None, ["kiro-cli"]), "")
+        self.assertEqual(self._warnings("off", ["kiro-cli"]), "")
 
 
 @unittest.skipUnless(shutil.which("node"), "Node.js is required")

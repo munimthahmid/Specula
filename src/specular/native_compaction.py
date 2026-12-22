@@ -24,6 +24,10 @@ from specular.adapters.utils.claude_usage import restored_totals
 from specular.adapters.utils.sandbox import runs_sandboxed
 from specular.context_control import write_json
 
+# Bound the wait for a no-op acknowledgment. Once Kiro starts summarizing,
+# the normal compaction deadline applies instead.
+KIRO_FIRST_EVENT_TIMEOUT = 15.0
+
 
 @contextlib.asynccontextmanager
 async def process(argv: list[str], log: Path, env: dict[str, str] | None = None) -> AsyncIterator[Any]:
@@ -53,12 +57,15 @@ async def process(argv: list[str], log: Path, env: dict[str, str] | None = None)
 
 
 class Lines:
-    def __init__(self, child: Any) -> None:
+    def __init__(self, child: Any, *, jsonrpc: bool = False) -> None:
         self.child = child
+        self.jsonrpc = jsonrpc
         self.number = 0
         self.events: list[dict[str, Any]] = []
 
     async def send(self, value: dict[str, Any]) -> None:
+        if self.jsonrpc:
+            value = {"jsonrpc": "2.0", **value}
         self.child.stdin.write((json.dumps(value) + "\n").encode())
         await self.child.stdin.drain()
 
@@ -72,7 +79,9 @@ class Lines:
                 return event
         raise RuntimeError("Native compaction process exited before a completion response")
 
-    async def call(self, method: str, params: dict[str, Any], *, pi: bool = False) -> dict[str, Any]:
+    async def call(
+        self, method: str, params: dict[str, Any], *, pi: bool = False, collect_events: bool = True
+    ) -> dict[str, Any]:
         self.number += 1
         key = str(self.number)
         await self.send(
@@ -90,7 +99,7 @@ class Lines:
             if "method" in event and "id" in event:
                 # Compaction must not execute user tools or approve new work.
                 await self.send({"id": event["id"], "error": {"code": -32601, "message": "No tools during compaction"}})
-            else:
+            elif collect_events:
                 self.events.append(event)
 
 
@@ -203,6 +212,69 @@ async def agy(state: dict[str, Any], log: Path) -> dict[str, Any]:
                     "evidence": checkpoint or event,
                     "agy_usage": usage,
                 }
+
+
+async def _kiro_summary_event(rpc: Lines, session_id: str) -> str:
+    while True:
+        event = rpc.events.pop(0) if rpc.events else await rpc.receive()
+        params = event.get("params", {})
+        if event.get("method") != "session/update" or params.get("sessionId") != session_id:
+            continue
+        update = params.get("update", {})
+        meta = (update.get("_meta") or {}).get("kiro") or {}
+        if update.get("sessionUpdate") != "session_info_update" or meta.get("replay"):
+            continue
+        kind = meta.get("kind")
+        if kind in ("summarization_started", "summarization_completed", "summarization_failed"):
+            return str(kind)
+
+
+async def kiro(state: dict[str, Any], log: Path) -> dict[str, Any]:
+    """Use Kiro V3's typed ACP command, never a chat prompt or a new session."""
+    from specular.adapters.kiro_cli import supports_compaction
+
+    if not await asyncio.to_thread(supports_compaction):
+        return {"status": "skipped", "error": "Context compaction requires Kiro CLI 3.12.0 or later."}
+    session_id = state["session_id"]
+    method = "_kiro/session/compact"
+    argv = ["kiro-cli", "acp", "--agent-engine", "v3", "--workspace-trust", "untrusted"]
+    async with process(argv, log) as child:
+        rpc = Lines(child, jsonrpc=True)
+        init = await rpc.call("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+        caps = init.get("agentCapabilities", {})
+        features = (caps.get("_meta") or {}).get("kiro") or {}
+        if not caps.get("loadSession") or method not in features.get("extensionMethods", []):
+            return {"status": "skipped", "error": "Kiro did not advertise native session compaction."}
+        # Without requireExisting, Kiro can create an empty session with the requested ID.
+        if features.get("strictSessionLoad") is not True:
+            return {"status": "skipped", "error": "Kiro cannot require an existing session."}
+        # Loading replays the conversation. Do not retain it or count old compactions.
+        params = {
+            "sessionId": session_id,
+            "cwd": state["cwd"],
+            "mcpServers": [],
+            "_meta": {"kiro": {"requireExisting": True}},
+        }
+        loaded = await rpc.call("session/load", params, collect_events=False)
+        # A strict load need not echo the requested ID. Reject any explicit mismatch.
+        metadata_id = (loaded.get("_meta") or {}).get("id", session_id)
+        if metadata_id != session_id or loaded.get("sessionId", session_id) != session_id:
+            raise RuntimeError("Kiro did not load the requested session")
+        rpc.events.clear()
+        result = await rpc.call(method, {"sessionId": session_id})
+        if result.get("sessionId", session_id) != session_id or result.get("success") is not True:
+            raise RuntimeError("Kiro did not confirm the compaction request for this session")
+        # Kiro also acknowledges an empty session with success=true. Require a
+        # live completion notification, which can arrive just after the reply.
+        try:
+            kind = await asyncio.wait_for(_kiro_summary_event(rpc, session_id), KIRO_FIRST_EVENT_TIMEOUT)
+        except asyncio.TimeoutError:
+            return {"status": "skipped", "error": "Kiro did not report a new summary."}
+        while kind == "summarization_started":
+            kind = await _kiro_summary_event(rpc, session_id)
+        if kind != "summarization_completed":
+            raise RuntimeError("Kiro could not summarize the session")
+        return {"status": "completed", "evidence": {"sessionId": session_id, "kind": kind}}
 
 
 async def pi(state: dict[str, Any], log: Path) -> dict[str, Any]:
@@ -333,7 +405,7 @@ async def compact(state: dict[str, Any], log: Path, alias: str = "") -> dict[str
     if not state.get("session_id") or not state.get("cwd"):
         raise ValueError("An existing native session is required")
     agent = state["adapter"]
-    functions = {"codex": codex, "pi": pi, "opencode": opencode, "copilot-cli": copilot, "agy": agy}
+    functions = {"codex": codex, "pi": pi, "opencode": opencode, "copilot-cli": copilot, "agy": agy, "kiro-cli": kiro}
     if agent != "claude-code" and agent not in functions:
         raise ValueError(f"Native compaction is not available for {agent}")
     if runs_sandboxed(agent):

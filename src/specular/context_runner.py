@@ -21,6 +21,7 @@ if __package__ in (None, ""):
 
 from specular import layout, stop_gate
 from specular.adapters.utils.claude_usage import invocation_usage
+from specular.adapters.utils.final_answer import read_answer
 from specular.adapters.utils.sandbox import runs_sandboxed
 from specular.adapters.utils.usage import UsageTotals, accumulate_usage
 from specular.context_control import (
@@ -129,11 +130,13 @@ def publish_usage(path: Path, agent: str, session_id: str | None, records: list[
     complete = all(record is not None and record.complete for record in records)
     cost_known = all(record is not None and record.cost_usd is not None for record in records)
     tokens_known = all(record is not None and record.total_tokens is not None for record in records)
+    credits = [r.credits for r in observed if r.credits is not None]
     write_json(
         path,
         {
             "agent": agent,
             "session_id": session_id,
+            **({"credits": sum(credits)} if credits else {}),
             "total_cost_usd": sum(r.cost_usd or 0 for r in observed) if cost_known else None,
             "usage": {
                 "total_tokens": sum(r.total_tokens or 0 for r in observed) if tokens_known else None,
@@ -241,9 +244,8 @@ def run(adapter: Path, arguments: list[str]) -> int:
                 return rc
             yielded = request.is_file()
             if yielded:
-                response = log.with_suffix(".last-message.txt") if adapter.stem == "codex" else log
                 expected = f"{YIELD_PREFIX} {env[TOKEN_ENV]}"
-                yielded = response.read_text(errors="replace").strip().splitlines()[-1:] == [expected]
+                yielded = read_answer(log).strip().splitlines()[-1:] == [expected]
             if not yielded:
                 if phase != "main":
                     return rc  # Never reinterpret an ordinary final response as a yield.

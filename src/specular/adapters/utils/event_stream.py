@@ -14,12 +14,14 @@ import os
 import re
 import signal
 import sys
+import time
 from collections import deque
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import BinaryIO, TextIO, cast
+from typing import BinaryIO, Literal, TextIO, cast
 
+from .final_answer import save_answer
 from .policy import (
     PLAIN_POLICY_DIAGNOSTIC_RC,
     POLICY_BLOCKED_RC,
@@ -76,6 +78,79 @@ class _LogEvent:
     text: str = ""
     fragment: bool = False
     message_end: bool = False
+    # "text" is the agent's own words to the user, "tool" a tool call it made,
+    # and "tool_end" the end of one. "activity" is anything else worth logging:
+    # diagnostics, sub-agents, and text that a later event repeats.
+    kind: Literal["text", "tool", "tool_end", "activity"] = "text"
+    call_id: object = None
+    # The agent finished its turn. A background command can still start another.
+    ends_turn: bool = False
+    # The model call behind this message failed, so the CLI may retry it.
+    failed: bool = False
+
+
+class _AnswerCollector:
+    """Collect the agent's final answer: what it wrote after its last tool call.
+
+    An agent works by writing and calling tools in turn, and stops with a message
+    that calls none, so text followed by a tool call was only a note. The parsers
+    label each event; nothing here depends on the adapter. The text of every
+    finished turn is kept, since one started by a background command often only
+    acknowledges it.
+
+    A call that is only reported once it ended still counts. The end of a known
+    call does not, as a background one can end after the answer.
+
+    What a failed model call wrote is dropped: the CLI retries the call, and the
+    new attempt can reach another verdict.
+    """
+
+    def __init__(self) -> None:
+        self._finished: list[str] = []
+        self._messages: list[str] = []
+        # How many of these messages came from a model call that succeeded.
+        self._completed = 0
+        self._fragments: list[str] = []
+        # A streamed message's end may repeat its whole text.
+        self._streamed = False
+        self._calls: set[object] = set()
+
+    def add(self, event: _LogEvent) -> None:
+        if event.kind in ("tool", "tool_end"):
+            if event.kind == "tool" or event.call_id not in self._calls:
+                self._messages.clear()
+                self._completed = 0
+                self._fragments.clear()
+            self._calls.add(event.call_id)
+        elif event.failed:
+            del self._messages[self._completed :]
+            self._fragments.clear()
+            self._streamed = False
+        elif event.kind == "text":
+            if event.fragment:
+                self._fragments.append(event.text)
+                # An empty fragment streams nothing, so the end still has the text.
+                self._streamed = self._streamed or bool(event.text)
+            else:
+                self._close_message()
+                if not (event.message_end and self._streamed):
+                    self._messages.append(event.text)
+                self._streamed = False
+                if event.message_end:
+                    self._completed = len(self._messages)
+        if event.ends_turn:
+            self._close_message()
+            self._finished += self._messages
+            self._messages.clear()
+            self._completed = 0
+
+    def _close_message(self) -> None:
+        self._messages.append("".join(self._fragments))
+        self._fragments.clear()
+
+    def text(self) -> str:
+        messages = [*self._finished, *self._messages, "".join(self._fragments)]
+        return "\n\n".join(message.strip() for message in messages if message.strip())
 
 
 _INVALID_RECORD = object()
@@ -83,12 +158,16 @@ _INVALID_RECORD = object()
 _PLAIN_DIAGNOSTIC_TAIL_LINES = 8
 
 
-def _line_event(text: str) -> _LogEvent:
-    return _LogEvent(text=text)
+def _tool_event(text: str, call_id: object = None) -> _LogEvent:
+    return _LogEvent(text=text, kind="tool", call_id=call_id)
+
+
+def _activity_event(text: str) -> _LogEvent:
+    return _LogEvent(text=text, kind="activity")
 
 
 def _text_event(text: str, concise: bool) -> _LogEvent:
-    return _line_event(summary(text) if concise else readable(text))
+    return _LogEvent(text=summary(text) if concise else readable(text))
 
 
 def _diagnostic_message(value: object) -> str:
@@ -104,7 +183,13 @@ def _diagnostic_message(value: object) -> str:
 
 def _diagnostic_event(kind: str, message: str, concise: bool) -> list[_LogEvent]:
     text = _text_event(message, concise).text
-    return [_line_event(f"adapter {kind}: {text}")] if text else []
+    return [_activity_event(f"adapter {kind}: {text}")] if text else []
+
+
+def _tool_end_events(call_id: object, error: str | None, concise: bool) -> list[_LogEvent]:
+    """The end of a tool call; only a failed one has a line to log."""
+    events = _diagnostic_event("tool error", error, concise) if error else [_LogEvent()]
+    return [replace(event, kind="tool_end", call_id=call_id) for event in events]
 
 
 def _claude_events(record: object, concise: bool) -> list[_LogEvent]:
@@ -112,7 +197,10 @@ def _claude_events(record: object, concise: bool) -> list[_LogEvent]:
         return []
     if record.get("type") == "result":
         result = record.get("result")
-        return [_text_event(result, concise)] if isinstance(result, str) else []
+        if not isinstance(result, str):
+            return []
+        event = _text_event(result, concise)
+        return [replace(event, kind="activity" if _claude_result_failed(record) else "text", ends_turn=True)]
     if record.get("type") != "assistant":
         return []
     message = record.get("message")
@@ -126,13 +214,23 @@ def _claude_events(record: object, concise: bool) -> list[_LogEvent]:
         text = block.get("text")
         name = block.get("name")
         if block.get("type") == "text" and isinstance(text, str):
-            events.append(_text_event(text, concise))
+            # The result record repeats the turn's final message. Text here may
+            # also come from a sub-agent.
+            events.append(replace(_text_event(text, concise), kind="activity"))
         elif block.get("type") == "tool_use" and isinstance(name, str):
-            events.append(_line_event(tool_summary(name, block.get("input"))))
+            events.append(_tool_event(tool_summary(name, block.get("input"))))
     return events
 
 
 def _copilot_events(record: object, concise: bool) -> list[_LogEvent]:
+    events = _copilot_record_events(record, concise)
+    if isinstance(record, dict) and record.get("agentId"):
+        # Only a sub-agent's events carry an agent ID.
+        return [replace(event, kind="activity") for event in events]
+    return events
+
+
+def _copilot_record_events(record: object, concise: bool) -> list[_LogEvent]:
     if not isinstance(record, dict):
         return []
     if record.get("type") == "session.task_complete":
@@ -163,7 +261,9 @@ def _copilot_events(record: object, concise: bool) -> list[_LogEvent]:
     if record.get("type") == "tool.execution_start" and isinstance(tool_name, str):
         if tool_name == "report_intent":
             return []
-        return [_line_event(tool_summary(tool_name, data.get("arguments")))]
+        line = tool_summary(tool_name, data.get("arguments"))
+        # Autopilot ends a run with task_complete, after writing its answer.
+        return [_activity_event(line) if tool_name == "task_complete" else _tool_event(line)]
     return []
 
 
@@ -192,11 +292,15 @@ def _codex_events(record: object, concise: bool) -> list[_LogEvent]:
     if record_type != "item.started" or not isinstance(item_type, str):
         return []
     if item_type == "command_execution":
-        return [_line_event(tool_summary(item_type, {"command": item.get("command")}))]
+        return [_tool_event(tool_summary(item_type, {"command": item.get("command")}))]
     if item_type in {"mcp_tool_call", "web_search"}:
         name = item.get("tool") or item_type
-        return [_line_event(tool_summary(str(name), item.get("arguments")))]
+        return [_tool_event(tool_summary(str(name), item.get("arguments")))]
     return []
+
+
+def _opencode_step_end(concise: bool, *, failed: bool = False) -> list[_LogEvent]:
+    return [] if concise else [_LogEvent(message_end=True, failed=failed)]
 
 
 def _opencode_events(record: object, concise: bool) -> list[_LogEvent]:
@@ -210,7 +314,12 @@ def _opencode_events(record: object, concise: bool) -> list[_LogEvent]:
             name = error.get("name")
             if not message and isinstance(name, str):
                 message = name
-        return _diagnostic_event("error", message, concise)
+        return [*_diagnostic_event("error", message, concise), *_opencode_step_end(concise, failed=True)]
+    if record.get("type") == "step_start":
+        # A step that never finished failed, and this one retries it.
+        return _opencode_step_end(concise, failed=True)
+    if record.get("type") == "step_finish":
+        return _opencode_step_end(concise)
     part = record.get("part")
     if not isinstance(part, dict):
         return []
@@ -222,7 +331,7 @@ def _opencode_events(record: object, concise: bool) -> list[_LogEvent]:
     name = part.get("tool")
     state = part.get("state")
     arguments = state.get("input") if isinstance(state, dict) else None
-    events = [_line_event(tool_summary(name, arguments))] if isinstance(name, str) else []
+    events = [_tool_event(tool_summary(name, arguments))] if isinstance(name, str) else []
     if isinstance(state, dict) and state.get("status") == "error":
         error = _diagnostic_message(state.get("error"))
         if error:
@@ -675,19 +784,21 @@ def _pi_events(record: object, concise: bool) -> list[_LogEvent]:
         if terminal_error:
             events = _diagnostic_event("error", terminal_error, concise)
             if not concise:
-                events.append(_LogEvent(message_end=True))
+                events.append(_LogEvent(message_end=True, failed=True))
             return events
         if not concise:
             # Pi usually streams text_delta records first, but some providers
             # populate only the terminal message. The stream handler uses this
             # full text strictly as a fallback when it saw no deltas.
             text = _pi_message_text(message)
-            return [_LogEvent(text=readable(text) if text else "", message_end=True)]
+            # Pi also drops an answer cut off by the length limit and retries it.
+            truncated = message.get("stopReason") == "length"
+            return [_LogEvent(text=readable(text) if text else "", message_end=True, failed=truncated)]
         text = _pi_message_text(message)
         return [_text_event(text, concise=True)] if text else []
     if record_type == "tool_execution_start":
         name = record.get("toolName")
-        return [_line_event(tool_summary(name, record.get("args")))] if isinstance(name, str) else []
+        return [_tool_event(tool_summary(name, record.get("args")))] if isinstance(name, str) else []
     if _pi_successful_terminating_tool(record):
         text = _pi_tool_result_text(record.get("result"))
         return [_text_event(text, concise)] if text else []
@@ -719,14 +830,14 @@ def _agy_events(record: object, concise: bool) -> list[_LogEvent]:
             tool_info = update.get("tool_info")
             if not isinstance(tool_name, str) and isinstance(tool_info, dict):
                 tool_name = tool_info.get("name")
-            if state == "ACTIVE" and isinstance(tool_name, str):
-                params = tool_info.get("parameters") if isinstance(tool_info, dict) else None
-                return [_line_event(tool_summary(tool_name, params))]
-            if state == "DONE" and isinstance(tool_info, dict) and tool_info.get("error"):
-                error = _diagnostic_message(tool_info.get("error"))
-                if error:
-                    label = summary(tool_name, 60) if isinstance(tool_name, str) else "tool"
-                    return _diagnostic_event("tool error", f"{label}: {error}", concise)
+            name = tool_name if isinstance(tool_name, str) else "tool"
+            info = tool_info if isinstance(tool_info, dict) else {}
+            step_index = update.get("step_index")
+            call_id = name if step_index is None else step_index
+            if state == "ACTIVE":
+                return [_tool_event(tool_summary(name, info.get("parameters")), call_id)]
+            error = _diagnostic_message(info.get("error"))
+            return _tool_end_events(call_id, f"{summary(name, 60)}: {error}" if error else None, concise)
         return []
     if event_type == "result":
         res = record.get("result")
@@ -826,19 +937,18 @@ def _cursor_cli_events(record: object, concise: bool) -> list[_LogEvent]:
         # final "VERDICT: ..." must stay on its own line. Cursor repeats that
         # message afterwards, so this only breaks the line (a newline fragment)
         # and does not end the message whose repeat must stay suppressed.
-        return [] if concise else [_LogEvent(text="\n", fragment=True)]
+        return [] if concise else [_LogEvent(text="\n", fragment=True, kind="activity", ends_turn=True)]
     if event_type == "tool_call":
         tool = _cursor_cli_tool(record)
         if tool is None:
             return []
         name, body = tool
+        call_id = record.get("call_id")
         if record.get("subtype") == "started":
-            line = _cursor_cli_tool_line(name, body.get("args"))
-            return [_line_event(line)] if line else []
+            return [_tool_event(_cursor_cli_tool_line(name, body.get("args")) or "", call_id)]
         if record.get("subtype") == "completed":
             failure = _cursor_cli_tool_failure(body)
-            if failure:
-                return _diagnostic_event("tool error", f"{name}: {failure}", concise)
+            return _tool_end_events(call_id, f"{name}: {failure}" if failure else None, concise)
         return []
     if event_type == "result" and _cursor_cli_result_failed(record):
         message = _diagnostic_message(record.get("result")) or f"cursor-cli result {record.get('subtype')}"
@@ -939,13 +1049,15 @@ def _kiro_cli_events(record: object, concise: bool) -> list[_LogEvent]:
         if concise or not isinstance(text, str) or not text:
             return []
         return [_LogEvent(text=readable_fragment(text), fragment=True)]
+    call_id = update.get("toolCallId")
     if kind == "tool_call":
-        line = _kiro_cli_tool_line(update)
-        return [_line_event(line)] if line else []
+        return [_tool_event(_kiro_cli_tool_line(update) or "", call_id)]
+    if kind == "tool_call_update" and update.get("status") == "completed":
+        return _tool_end_events(call_id, None, concise)
     if kind == "tool_call_update" and update.get("status") == "failed":
         title = update.get("title")
         label = summary(title, 60) if isinstance(title, str) and title else "tool"
-        return _diagnostic_event("tool error", f"{label}: {_kiro_cli_tool_failure(update)}", concise)
+        return _tool_end_events(call_id, f"{label}: {_kiro_cli_tool_failure(update)}", concise)
     return []
 
 
@@ -981,7 +1093,7 @@ _PARSERS: dict[str, Callable[[object, bool], list[_LogEvent]]] = {
 def _is_tool_echo(adapter_name: str, record: object) -> bool:
     """True for records that only replay a tool's output back to the model.
 
-    Nothing downstream reads them — not the parsers above, not the adapter's
+    Nothing downstream reads that output — not the parsers above, not the adapter's
     result lookup — yet they carry the full text of every file the agent opened,
     which is the bulk of a long phase's stream. Claude keeps its own complete
     session JSONL under `CLAUDE_CONFIG_DIR/projects/`, so dropping them from our
@@ -1043,7 +1155,7 @@ def _read_line(
         # happens to be valid JSON must remain text rather than masquerading as
         # a provider event envelope.
         text = summary(line, SUMMARY_LIMIT if concise else None)
-        return True, [_line_event(text)] if text else [], _INVALID_RECORD
+        return True, [_activity_event(text)] if text else [], _INVALID_RECORD
     try:
         record = json.loads(line)
     except (TypeError, ValueError):
@@ -1052,14 +1164,12 @@ def _read_line(
             # Pre-JSON Copilot output is the agent's response, not a diagnostic
             # channel. Preserve wording such as "tests failed before the fix"
             # and literal "API Error:" markers without guessing their meaning.
-            return True, [_line_event(text)] if text else [], _INVALID_RECORD
+            return True, [_activity_event(text)] if text else [], _INVALID_RECORD
         is_error = any(term in text.casefold() for term in ("error", "failed", "require", "invalid", "unknown"))
         if text and (is_error or not concise):
-            return True, [_line_event(f"adapter error: {text}" if is_error else text)], _INVALID_RECORD
+            return True, [_activity_event(f"adapter error: {text}" if is_error else text)], _INVALID_RECORD
         return True, [], _INVALID_RECORD
-    if _is_tool_echo(adapter_name, record):
-        return False, [], record
-    return True, _PARSERS[adapter_name](record, concise), record
+    return not _is_tool_echo(adapter_name, record), _PARSERS[adapter_name](record, concise), record
 
 
 def parse_events(adapter_name: str, lines: list[str], *, concise: bool = True) -> list[str]:
@@ -1094,6 +1204,27 @@ _STRUCTURED_STREAM_ADAPTERS = frozenset(
 )
 
 
+def _is_heartbeat(adapter_name: str, record: object) -> bool:
+    """A record the CLI prints on a timer while a tool runs, which says nothing about progress.
+
+    Claude Code prints one every 30 seconds for as long as a tool call lasts, so
+    a tool stuck on stdin would otherwise never look silent.
+    """
+    if adapter_name == "claude-code":
+        return isinstance(record, dict) and record.get("type") == "tool_progress" and record.get("heartbeat") is True
+    return False
+
+
+def last_output_path(log_path: Path) -> Path:
+    """The hidden file beside an adapter's ``--log`` that dates the CLI's last output.
+
+    The phase runner creates it before a launch when the silence timeout is on,
+    and reads its mtime; ``stream_events`` only refreshes an existing file. The
+    leading dot keeps it out of workspace snapshots, which skip hidden paths.
+    """
+    return log_path.with_name(f".{log_path.name}.last-output")
+
+
 def stream_events(
     adapter: str,
     activity_path: Path,
@@ -1108,8 +1239,10 @@ def stream_events(
     A sink can fail after hours of work (disk full, revoked mount, broken pipe).
     Keep consuming the source and writing the other sink, then report all sink
     failures at EOF so the underlying CLI never receives SIGPIPE from us. The
-    activity sidecar is progress telemetry; agent.log is the scheduler-facing
-    durable result and therefore the only sink that affects helper status.
+    activity sidecar is progress telemetry; agent.log and the final answer
+    beside it are durable results and therefore the only sinks that affect
+    helper status. Two callers save the answer themselves: Codex writes its own,
+    and pre-JSON Copilot output has nothing that marks one.
     """
     source = source if source is not None else sys.stdin.buffer
     adapter_name = _ADAPTER_NAMES[adapter]
@@ -1143,6 +1276,7 @@ def stream_events(
     session_changed = False
     raw_log: BinaryIO | None = None
     log: TextIO | None = None
+    answer = _AnswerCollector()
 
     # encoding/errors explicitly: the agent writes whatever it likes, and the
     # ambient locale must not be able to kill a run with a UnicodeEncodeError.
@@ -1154,6 +1288,19 @@ def stream_events(
         log = log_path.open("w", encoding="utf-8", errors="replace")
     except OSError as exc:
         readable_failures.append(f"readable log {log_path}: {exc}")
+
+    last_output = last_output_path(log_path)
+    last_output_marked_at = float("-inf")
+
+    def mark_output() -> None:
+        # At most once a second: the phase runner counts silence in minutes.
+        nonlocal last_output_marked_at
+        now = time.monotonic()
+        if now - last_output_marked_at < 1.0:
+            return
+        last_output_marked_at = now
+        with contextlib.suppress(OSError):
+            os.utime(last_output)
 
     def write_raw(data: bytes) -> None:
         nonlocal raw_log
@@ -1191,6 +1338,8 @@ def stream_events(
         nonlocal structured_error, successful_terminal, terminal_record
         decoded = raw_line.decode(errors="replace")
         keep, events, record = _read_line(adapter_name, decoded, concise=False, structured=structured_stream)
+        if not _is_heartbeat(adapter_name, record):
+            mark_output()
         if structured_stream and decoded.strip():
             if record is _INVALID_RECORD:
                 # In a promised JSON stream, non-JSON output belongs to the CLI
@@ -1355,6 +1504,7 @@ def stream_events(
         if keep and not raw_already_written:
             write_raw(_compact_activity_line(adapter_name, record, raw_line))
         for event in events:
+            answer.add(event)
             if event.message_end:
                 if fragment_active:
                     if line_open:
@@ -1371,7 +1521,9 @@ def stream_events(
                     continue
                 last_event = ""
                 fragment_active = True
-                if adapter_name in {"pi", "cursor-cli"}:
+                # Cursor's background-task notice only breaks the line: a message
+                # that then arrives whole was not streamed and must be written.
+                if adapter_name in {"pi", "cursor-cli"} and event.kind == "text":
                     pi_message_had_fragments = True
                 write_readable(event.text)
                 line_open = not event.text.endswith("\n")
@@ -1425,6 +1577,18 @@ def stream_events(
                 target = raw_failures if sink_name == "activity log" else readable_failures
                 target.append(f"{sink_name} {path}: {exc}")
 
+    terminal_error = _terminal_error(
+        adapter_name,
+        terminal_record,
+        pi_agent_ended=pi_agent_ended,
+        pi_terminating_tool_completed=pi_terminating_tool_completed,
+    )
+    if structured_stream and adapter_name != "codex":
+        try:
+            save_answer(log_path, answer.text() if successful_terminal and terminal_error is None else "")
+        except OSError as exc:
+            readable_failures.append(f"final answer of {log_path}: {exc}")
+
     for failure in raw_failures:
         print(f"adapter event stream warning: {failure}", file=sys.stderr)
     for failure in readable_failures:
@@ -1466,12 +1630,7 @@ def stream_events(
         plain_transient_error=plain_transient_error,
         session_id=captured_session_id,
         successful_terminal=successful_terminal,
-        terminal_error=_terminal_error(
-            adapter_name,
-            terminal_record,
-            pi_agent_ended=pi_agent_ended,
-            pi_terminating_tool_completed=pi_terminating_tool_completed,
-        ),
+        terminal_error=terminal_error,
         plain_diagnostics=tuple(plain_diagnostics),
         final_plain_diagnostic=final_plain_diagnostic,
         final_plain_line_count=final_plain_line_count,

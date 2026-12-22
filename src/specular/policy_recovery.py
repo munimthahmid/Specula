@@ -37,6 +37,7 @@ if __package__ in (None, ""):
 from specular import layout, progress
 from specular.adapters.utils.policy import POLICY_BLOCKED_RC
 from specular.adapters.utils.sandbox import runs_sandboxed
+from specular.context_control import COMPACTION_AGENTS
 from specular.prompts import render
 
 SESSION_CONTINUATIONS = 5
@@ -44,8 +45,6 @@ SESSION_COMPACTIONS = 2
 RESEARCH_CONTEXT_FIRST_CONVERSATION = 2
 RESEARCH_CONTEXT_VARIANTS = 3
 STALLED_CONVERSATION_LIMIT = 2
-# Adapters with a native compactor (native_compaction.compact).
-COMPACTION_AGENTS = frozenset({"agy", "claude-code", "codex", "copilot-cli", "opencode", "pi"})
 # Workspace files Specular itself rewrites; they never show agent progress.
 SPECULAR_OWNED_FILES = ("index.md", "summary.md")
 COMPACTION_RECEIPT_SUFFIX = ".policy-compaction.json"

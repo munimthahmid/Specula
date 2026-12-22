@@ -98,6 +98,8 @@ def test_recorded_builtin_tools_have_specific_log_lines(tmp_path: Path) -> None:
         "spawning subagent: Count data.txt lines",
     ]
     assert not any("getMcpTools" in line for line in lines)
+    # This message arrived whole, right after the notice that the background command finished.
+    assert lines[-1] == "All ten steps succeeded."
 
 
 def test_text_after_a_background_task_starts_a_new_line(tmp_path: Path) -> None:

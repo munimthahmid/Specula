@@ -69,13 +69,13 @@ class IncrementalCLI(unittest.TestCase):
             '      printf "interrupted\\n" > "$log"\n'
             "      exit 9\n"
             "    fi\n"
-            '    if [ -f "$0.reject" ]; then printf "not complete\\n" > "$log"; exit 0; fi\n'
+            '    if [ -f "$0.reject" ]; then printf "not complete\\n" | tee "$log" > "${log%.log}.last-message.txt"; exit 0; fi\n'
             '    if [ -f "$resume" ]; then cp "$resume" "$0.resumed"; fi\n'
             '    if [ ! -f "$0.nochange" ]; then printf "updated fixture model\\n" > "$SPECULAR_WORK_DIR/spec/base.tla"; fi\n'
             '    python3 "$0.result.py" "$SPECULAR_WORK_DIR" "$SPECULAR_RUN_DIR" "$0"\n'
             '    if [ -f "$0.omit-verdict" ]; then rm "$SPECULAR_WORK_DIR/spec/final-result.json"; fi\n'
             '    printf \'{"agent":"codex","session_id":"fixture-native-session","usage":{"total_tokens":150,"cached_input_tokens":50},"total_cost_usd":0.01,"usage_complete":true}\\n\' > "${log%.log}.usage.json"\n'
-            '    printf "SPECULAR_INCREMENTAL_COMPLETE %s\\n" "$(basename "$SPECULAR_RUN_DIR")" > "$log"\n'
+            '    printf "SPECULAR_INCREMENTAL_COMPLETE %s\\n" "$(basename "$SPECULAR_RUN_DIR")" | tee "$log" > "${log%.log}.last-message.txt"\n'
             "    exit 0\n"
             "    ;;\n",
         )
@@ -790,7 +790,7 @@ class IncrementalCLI(unittest.TestCase):
             "from specular.context_control import request_compaction; "
             'Path(sys.argv[1]).write_text(json.dumps({"adapter":"fake","session_id":"fixture-context-session","cwd":os.getcwd()})); '
             'request_compaction("ci-context.md")\' "$resume"\n'
-            '      printf "SPECULAR_CONTEXT_YIELD %s\\n" "$SPECULAR_CONTEXT_TOKEN" > "$log"\n'
+            '      printf "SPECULAR_CONTEXT_YIELD %s\\n" "$SPECULAR_CONTEXT_TOKEN" | tee "$log" > "${log%.log}.last-message.txt"\n'
             '      touch "$0.context-yielded"\n'
             "      exit 0\n"
             "    fi\n",

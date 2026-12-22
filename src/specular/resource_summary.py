@@ -317,6 +317,7 @@ class UsageRecord:
     cost_usd: float | None
     complete: bool
     pricing_version: str | None = None
+    credits: float | None = None
 
 
 class ResourceInvocationRecorder:
@@ -1650,6 +1651,7 @@ def _normalized_usage(payload: dict[str, object], usage: dict[str, object]) -> U
         agent=agent,
         session_id=_optional_string(payload.get("session_id")),
         pricing_version=_optional_string(payload.get("pricing_version")),
+        credits=_nonnegative_float(payload.get("credits")),
         total_tokens=tokens,
         cached_input_tokens=cached,
         cost_usd=cost,

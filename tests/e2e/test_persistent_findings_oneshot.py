@@ -27,6 +27,11 @@ class OneShotFindings(unittest.TestCase):
             + textwrap.dedent("""\
                 mode, location, log, adapter = sys.argv[1:]
                 location, adapter = Path(location), Path(adapter)
+
+                def answer(text):
+                    Path(log).write_text(text)
+                    Path(log).with_suffix('.last-message.txt').write_text(text)
+
                 candidate = {'id':'MC-1', 'source':'model-checking', 'title':'Fixture reply defect',
                              'invariant':'ReplySafety', 'config':'spec/MC.cfg', 'counterexample':'spec/ce.txt'}
                 if mode == 'validate':
@@ -42,7 +47,7 @@ class OneShotFindings(unittest.TestCase):
                 elif location.name == '.consolidate.prompt.md':
                     work = location.parent.parent
                     (work/'spec/candidates.json').write_text((work/'spec/findings.json').read_text())
-                    Path(log).write_text('Fixture consolidation completed.\\n')
+                    answer('Fixture consolidation completed.\\n')
                 else:
                     fdir, work = location.parent, location.parent.parent.parent
                     count = adapter.with_suffix('.confirmation-count')
@@ -60,7 +65,7 @@ class OneShotFindings(unittest.TestCase):
                     if 'MC-1' in pf.index(work):
                         proposal['revises'] = pf.record_digest(work, 'MC-1')
                     (fdir/'issue.json').write_text(json.dumps(proposal))
-                    Path(log).write_text('- **Source**: MC\\n- **Novelty**: NEW\\n\\n'
+                    answer('- **Source**: MC\\n- **Novelty**: NEW\\n\\n'
                                          '## Description\\nFixture result; no real verification performed.\\n'
                                          'VERDICT: REPRODUCED\\n')
                 """)
@@ -163,6 +168,11 @@ class OneShotFindings(unittest.TestCase):
             + textwrap.dedent("""\
                 mode, location, log, adapter = sys.argv[1:5]
                 location, adapter = Path(location), Path(adapter)
+
+                def answer(text):
+                    Path(log).write_text(text)
+                    Path(log).with_suffix('.last-message.txt').write_text(text)
+
                 def bump(name):
                     count = adapter.with_suffix('.' + name)
                     count.write_text(count.read_text() + 'x' if count.exists() else 'x')
@@ -178,7 +188,7 @@ class OneShotFindings(unittest.TestCase):
                 if location.name == '.consolidate.prompt.md':
                     work = location.parent.parent
                     (work/'spec/candidates.json').write_text((work/'spec/findings.json').read_text())
-                    Path(log).write_text('Fixture consolidation completed.\\n')
+                    answer('Fixture consolidation completed.\\n')
                     raise SystemExit(0)
                 resume = Path(sys.argv[5])
                 fdir, work, stem = location.parent, location.parent.parent.parent, location.name
@@ -187,7 +197,7 @@ class OneShotFindings(unittest.TestCase):
                     bump(fid + '-issue')
                     with adapter.with_suffix('.issue-sessions').open('a') as sessions:
                         sessions.write(resume.read_text())
-                    Path(log).write_text('Could not shorten the fixture title.\\n')
+                    answer('Could not shorten the fixture title.\\n')
                     raise SystemExit(0)
                 if bump(fid + '-confirm') == 1:
                     resume.write_text('fixture-session-' + fid + '\\n')
@@ -206,7 +216,7 @@ class OneShotFindings(unittest.TestCase):
                                      {'root': 'work', 'path': 'spec/base.tla'}],
                     'evidence': [repro]}
                 (fdir/'issue.json').write_text(json.dumps(proposal))
-                Path(log).write_text('- **Source**: MC\\n- **Novelty**: NEW\\n\\n'
+                answer('- **Source**: MC\\n- **Novelty**: NEW\\n\\n'
                                      '## Description\\nFixture result; no real verification performed.\\n'
                                      'VERDICT: REPRODUCED\\n')
                 """)

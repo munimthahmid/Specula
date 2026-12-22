@@ -77,7 +77,7 @@ def test_startup_check_passes_valid_and_unrelated_values() -> None:
 
 READERS: list[tuple[str, Callable[[], object]]] = [
     ("SPECULAR_SANDBOX", lambda: sandbox.wrap(["agent"], "/w")),
-    ("SPECULAR_SANDBOX", lambda: sandbox.warn_unsupported(["pi"])),
+    ("SPECULAR_SANDBOX", lambda: sandbox.warn_unsupported(["kiro-cli"])),
     ("SPECULAR_SANDBOX", lambda: sandbox.runs_sandboxed("codex")),
     ("SPECULAR_SANDBOX", lambda: phaselib._pin_sandbox_config(dict(os.environ), Path.cwd())),
     ("SPECULAR_PROGRESS", progress.enabled),

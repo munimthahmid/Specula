@@ -176,7 +176,7 @@ class TestCallSites(unittest.TestCase):
 
     def test_rate_limit_wait_uses_a_registered_agents_check(self) -> None:
         phase = phaselib.Phase()
-        phase._rate_limit_agent = AGENT
+        phase._agent = AGENT
         with (
             mock.patch.dict(quota.QUOTA_CHECKS, {AGENT: fake_check()}),
             mock.patch.object(quota, "wait_for_quota") as waited,

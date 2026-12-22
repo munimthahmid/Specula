@@ -1,6 +1,6 @@
 # Pi
 
-Pi (`--agent=pi`) can run models from many providers. It does not run in Specular's sandbox, and `specular setup` does not register MCP servers for it.
+Pi (`--agent=pi`) can run models from many providers. `specular setup` does not register MCP servers for it.
 
 ## Setup
 
@@ -14,7 +14,12 @@ Specular's Pi adapter also reads `PI_MODEL` and `PI_EFFORT`. Model names take Pi
 
 ## Sandbox
 
-Pi does not run in the sandbox. With `SPECULAR_SANDBOX=on`, Specular prints a warning and runs Pi without it.
+In the sandbox, Pi uses its own agent directory for each directory it runs in: `~/.pi/agent-specular-sandbox-<hash>`, beside your agent directory. Your settings, models, extensions and skills are linked into it, so Pi reads them but cannot change them. Sessions stay in its `sessions` directory. Specular ignores `PI_CODING_AGENT_SESSION_DIR` and the `sessionDir` setting there, so `pi --resume` outside the sandbox does not list these sessions, and a run cannot be resumed after you turn the sandbox on or off. If Specular cannot create this directory, it stops before starting Pi.
+
+`auth.json`, `models-store.json` and `mcp-auth.json` are shared by all sandboxed runs through hard links in `~/.pi/agent/specular-sandbox/shared`, so a login or token refresh reaches your files. If one of them is on another file system than the agent directory, Specular stops before starting Pi.
+
+- **Credentials:** a sandboxed agent can change these three files. Pi runs an API key in `auth.json` that starts with `!` as a command, also outside the sandbox.
+- **Parallel runs:** with a subscription login, use Pi 1.5.1 or later, which prevents sandboxed runs from refreshing the same token at once. This does not cover Pi running outside the sandbox at the same time, or logins to MCP servers; if two runs refresh such a token at once, one can fail.
 
 ## Resource monitoring
 

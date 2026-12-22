@@ -88,6 +88,45 @@ def _running_tlc_task(case: unittest.TestCase, work: Path, owner: Path) -> tuple
     return job, finish
 
 
+def _completed_turn(run: Callable[..., Any]) -> Callable[..., Any]:
+    """Stand-in for the Popen of run_agent_blocking: the turn is ``run``, which returns its result."""
+
+    class _Turn:
+        def __init__(self, cmd: list[str], **kwargs: Any) -> None:
+            self.returncode = run(cmd, **kwargs).returncode
+
+        def __enter__(self) -> _Turn:
+            return self
+
+        def __exit__(self, *_exc: object) -> None:
+            return None
+
+        def wait(self, timeout: float | None = None) -> int:
+            return int(self.returncode)
+
+    return _Turn
+
+
+def _silent_adapter_body(sleeper: Path, success: str) -> str:
+    """Adapter script whose first attempt starts a quiet child and waits on it; later attempts run ``success``."""
+    return (
+        'printf x >> "$COUNT_FILE"\n'
+        'attempt=$(wc -c < "$COUNT_FILE" | tr -d " ")\n'
+        'for arg do case "$arg" in '
+        "--prompt-file=*) prompt=${arg#*=} ;; "
+        "--resume-state=*) resume=${arg#*=} ;; "
+        "esac; done\n"
+        'cp "$prompt" "$CAPTURE_DIR/prompt-$attempt.md"\n'
+        'if [ "$attempt" -eq 1 ]; then\n'
+        '  printf "silent-session\\n" > "$resume"\n'
+        "  sleep 600 &\n"
+        f'  printf "%s\\n" "$!" > "{sleeper}"\n'
+        "  wait\n"
+        "fi\n"
+        '[ "$(cat "$resume")" = "silent-session" ]\n' + success
+    )
+
+
 def _is_running(pid: int) -> bool:
     """Whether ``pid`` exists and is not a zombie (``ps`` prints nothing, not even an error, for a missing pid)."""
     ps = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True)
@@ -1157,7 +1196,7 @@ class TestRulePinning(PhaseCase):
     def test_blocking_turn_pins_rules_on_every_invocation(self) -> None:
         self.write_adapter(
             'if [ "$attempt" -eq 1 ]; then printf "session-1\\n" > "$resume"; exit 74; fi\n'
-            'printf "answer\\n" > "$log"\n'
+            'printf "answer\\n" | tee "$log" > "${log%.log}.last-message.txt"\n'
         )
         prompt_file = self.captures / "turn.prompt.md"
 
@@ -1183,7 +1222,7 @@ class TestRulePinning(PhaseCase):
 
     def test_blocking_turn_without_rules_keeps_legacy_argv(self) -> None:
         self.set_env("SPECULAR_RULES", "off")
-        self.write_adapter('printf "answer\\n" > "$log"\n')
+        self.write_adapter('printf "answer\\n" | tee "$log" > "${log%.log}.last-message.txt"\n')
         prompt_file = self.captures / "turn.prompt.md"
 
         rc, _ = phaselib.run_agent_blocking(
@@ -1230,7 +1269,7 @@ class TestRulePinning(PhaseCase):
 class TestReactiveRateLimitWait(unittest.TestCase):
     def test_non_claude_agent_uses_fixed_fallback_sleep(self) -> None:
         phase = phaselib.Phase()
-        phase._rate_limit_agent = "codex"
+        phase._agent = "codex"
         out = io.StringIO()
 
         with (
@@ -1246,7 +1285,7 @@ class TestReactiveRateLimitWait(unittest.TestCase):
 
     def test_claude_agent_uses_quota_wait(self) -> None:
         phase = phaselib.Phase()
-        phase._rate_limit_agent = "claude-code"
+        phase._agent = "claude-code"
 
         with (
             mock.patch.object(quota, "wait_for_quota") as wait_for_quota,
@@ -1755,8 +1794,8 @@ class TestHandoffGate(PhaseCase):
         self.assertIn("(16/17): starting fresh conversation 2 with research context 1", out)
         self.assertNotIn("(18/17)", out)
 
-    def test_sandboxed_agents_skip_compaction_and_others_still_compact(self) -> None:
-        for agent, compacted in (("claude-code", False), ("codex", False), ("copilot-cli", False), ("pi", True)):
+    def test_sandboxed_agents_skip_compaction(self) -> None:
+        for agent in ("claude-code", "codex", "copilot-cli", "pi"):
             with self.subTest(agent=agent):
                 captures = self.use_ladder_adapter(agent=agent)
                 self.set_env("SPECULAR_SANDBOX", "On")
@@ -1765,18 +1804,13 @@ class TestHandoffGate(PhaseCase):
                 rc, out = self.run_analysis(options=["--policy-retries=7"])
 
                 self.assertEqual(rc, POLICY_BLOCKED_RC, out)
-                compactions = captures / "compactions"
-                if compacted:
-                    self.assertEqual(compactions.read_text().split(), ["s-1", "s-1"])
-                    self.assertIn("(6/7): compacting the session before continuing (1/2)", out)
-                else:
-                    self.assertFalse(compactions.exists())
-                    self.assertEqual(
-                        _ladder_sessions(captures),
-                        ["1 new", *[f"{n} resumed s-1" for n in range(2, 7)], "7 new", "8 resumed s-7"],
-                    )
-                    self.assertIn("(6/7): starting fresh conversation 1", out)
-                    self.assertNotIn("compacting the session", out)
+                self.assertFalse((captures / "compactions").exists())
+                self.assertEqual(
+                    _ladder_sessions(captures),
+                    ["1 new", *[f"{n} resumed s-1" for n in range(2, 7)], "7 new", "8 resumed s-7"],
+                )
+                self.assertIn("(6/7): starting fresh conversation 1", out)
+                self.assertNotIn("compacting the session", out)
 
     def test_failed_compaction_starts_a_fresh_conversation_on_the_same_budget_unit(self) -> None:
         captures = self.use_ladder_adapter()
@@ -1921,6 +1955,27 @@ class TestHandoffGate(PhaseCase):
         self.assertEqual((self.work_dir() / "agent.attempt-1.log").read_text(), "temporary failure\n")
         self.assertEqual((self.work_dir() / "agent.log").read_text(), "continued in session-exact-123\n")
         self.assertIn("resuming the exact session (1/1)", out)
+
+    def test_silent_agent_is_stopped_and_resumed_as_a_stall(self) -> None:
+        count = self.tmp() / "count"
+        captures = self.tmp()
+        sleeper = captures / "sleeper.pid"
+        self.set_env("COUNT_FILE", str(count))
+        self.set_env("CAPTURE_DIR", str(captures))
+        self.patch_attr(phaselib, "_transient_resume_delay", lambda _attempt: 0.0)
+        self.patch_attr(phaselib, "SILENCE_MINUTE_SECONDS", 1.0)
+        self.write_adapter(
+            _silent_adapter_body(sleeper, 'printf "brief\\n" > "$SPECULAR_WORK_DIR/modeling-brief.md"\n')
+        )
+
+        rc, out = self.run_analysis(options=["--silence-timeout=2"])
+
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(count.read_text(), "xx")
+        self.assertFalse(_is_running(int(sleeper.read_text())))
+        self.assertEqual((captures / "prompt-2.md").read_text(), phaselib._STALL_SESSION_RESUME_PROMPT)
+        self.assertIn("no agent output for 2 min; stopping the agent", out)
+        self.assertIn("stalled agent invocation; resuming the exact session (1/3)", out)
 
     def test_manual_resume_uses_exact_session_latest_extra_and_attempt_archive(self) -> None:
         count = self.tmp() / "count"
@@ -3332,7 +3387,7 @@ class TestRunAgentBlocking(PhaseCase):
         adapter.write_text(
             "#!/bin/sh\n"
             'for arg do case "$arg" in --log=*) log=${arg#*=} ;; esac; done\n'
-            'printf "done\\n" > "$log"\n'
+            'printf "done\\n" | tee "$log" > "${log%.log}.last-message.txt"\n'
             "usage=${log%.log}.usage.json\n"
             "printf '%s\\n' "
             '\'{"agent":"fake","total_cost_usd":0,"usage":{"total_tokens":0,'
@@ -3378,7 +3433,7 @@ class TestRunAgentBlocking(PhaseCase):
             'attempt=$(wc -c < "$COUNT_FILE" | tr -d " ")\n'
             'for arg do case "$arg" in --log=*) log=${arg#*=} ;; esac; done\n'
             "usage=${log%.log}.usage.json\n"
-            'printf "attempt-%s\\n" "$attempt" > "$log"\n'
+            'printf "attempt-%s\\n" "$attempt" | tee "$log" > "${log%.log}.last-message.txt"\n'
             'if [ "$attempt" -eq 1 ]; then\n'
             "  printf '%s\\n' "
             '\'{"session_id":"claude-turn","total_cost_usd":0.001784,'
@@ -3448,7 +3503,7 @@ class TestRunAgentBlocking(PhaseCase):
             "probe_rc=$?\n"
             f'printf "%s\\n%s\\n%s\\n%s\\n" "$probe_rc" "${{GIT_DIR-unset}}" '
             f'"$GIT_SSH_COMMAND" "$GIT_CEILING_DIRECTORIES" > "{capture}"\n'
-            'printf "done\\n" > "$log"\n'
+            'printf "done\\n" | tee "$log" > "${log%.log}.last-message.txt"\n'
         )
         adapter.chmod(0o755)
         self.set_env("SPECULAR_SOURCE_SNAPSHOT", "1")
@@ -3487,7 +3542,7 @@ class TestRunAgentBlocking(PhaseCase):
             'for arg do case "$arg" in --prompt-file=*) prompt=${arg#*=} ;; --log=*) log=${arg#*=} ;; esac; done\n'
             'cp "$prompt" "$CAPTURE_DIR/prompt-$attempt.md"\n'
             '[ "$attempt" -gt 2 ] || exit 76\n'
-            'printf "continued\\n" > "$log"\n'
+            'printf "continued\\n" | tee "$log" > "${log%.log}.last-message.txt"\n'
         )
         adapter.chmod(0o755)
         self.set_env("COUNT_FILE", str(count))
@@ -3942,7 +3997,7 @@ class TestRunAgentBlocking(PhaseCase):
             "  exit 74\n"
             "fi\n"
             '[ "$(cat "$resume")" = "blocking-session-456" ]\n'
-            'printf "continued answer\\n" > "$log"\n'
+            'printf "continued answer\\n" | tee "$log" > "${log%.log}.last-message.txt"\n'
         )
         adapter.chmod(0o755)
         self.set_env("COUNT_FILE", str(count))
@@ -3965,7 +4020,8 @@ class TestRunAgentBlocking(PhaseCase):
         self.assertEqual(rc, 0)
         self.assertEqual(text, "continued answer\n")
         self.assertEqual(count.read_text(), "xx")
-        sleep.assert_called_once_with(phaselib._transient_resume_delay(1))
+        # Popen.wait(timeout=...) also sleeps while it polls the turn; count only the backoff.
+        self.assertEqual(sleep.call_args_list.count(mock.call(phaselib._transient_resume_delay(1))), 1)
         self.assertEqual((captures / "prompt-1.md").read_text(), "original blocking prompt with detailed evidence")
         self.assertEqual((captures / "prompt-2.md").read_text(), phaselib._SESSION_RESUME_PROMPT)
         self.assertEqual((captures / "resume-paths").read_text().splitlines(), [str(captures / "turn.resume.json")] * 2)
@@ -3981,7 +4037,7 @@ class TestRunAgentBlocking(PhaseCase):
             'printf x >> "$COUNT_FILE"\n'
             'attempt=$(wc -c < "$COUNT_FILE" | tr -d " ")\n'
             'for arg do case "$arg" in --log=*) log=${arg#*=} ;; esac; done\n'
-            'printf "attempt-%s\\n" "$attempt" > "$log"\n'
+            'printf "attempt-%s\\n" "$attempt" | tee "$log" > "${log%.log}.last-message.txt"\n'
             "set -- $ADAPTER_CODES\n"
             "shift $((attempt - 1))\n"
             'exit "${1:-99}"\n'
@@ -4039,7 +4095,7 @@ class TestRunAgentBlocking(PhaseCase):
             "esac; done\n"
             'if [ ! -f "$resume" ]; then printf "conv-stall-session\\n" > "$resume"; fi\n'
             'cp "$prompt" "$CAPTURE_DIR/prompt-$attempt.md"\n'
-            'printf "attempt-%s\\n" "$attempt" > "$log"\n'
+            'printf "attempt-%s\\n" "$attempt" | tee "$log" > "${log%.log}.last-message.txt"\n'
             f'if [ "$attempt" -eq 1 ]; then exit {STALL_TIMEOUT_RC}; fi\n'
             "exit 0\n"
         )
@@ -4063,6 +4119,60 @@ class TestRunAgentBlocking(PhaseCase):
         self.assertIn("stalled with no progress", resumed_prompt)
         self.assertIn("/dev/null", resumed_prompt)
 
+    def test_silent_blocking_turn_is_stopped_with_its_children_and_resumed_as_a_stall(self) -> None:
+        adapter = self.tmp() / "adapter.sh"
+        count = self.tmp() / "count"
+        captures = self.tmp()
+        sleeper = captures / "sleeper.pid"
+        adapter.write_text("#!/bin/sh\nset -eu\n" + _silent_adapter_body(sleeper, ":\n"))
+        adapter.chmod(0o755)
+        self.set_env("COUNT_FILE", str(count))
+        self.set_env("CAPTURE_DIR", str(captures))
+        self.patch_attr(phaselib, "SILENCE_MINUTE_SECONDS", 1.0)
+        with mock.patch("specular.phaselib.time.sleep"):
+            rc, _text = phaselib.run_agent_blocking(
+                adapter,
+                "original finding prompt",
+                captures / "turn.prompt.md",
+                captures / "turn.log",
+                phase_key="bug_confirmation",
+                work_dir=self.work_dir(),
+                claude_alias="profile",
+                silence_timeout=2,
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(count.read_text(), "xx")
+        # The quiet child shares the phase's process group, so only a tree kill reaches it.
+        self.assertFalse(_is_running(int(sleeper.read_text())))
+        self.assertEqual((captures / "prompt-2.md").read_text(), phaselib._STALL_SESSION_RESUME_PROMPT)
+
+    def test_quiet_blocking_turn_runs_on_while_its_tlc_task_runs_or_the_timeout_is_off(self) -> None:
+        self.patch_attr(phaselib, "SILENCE_MINUTE_SECONDS", 0.2)
+        for silence_timeout, tlc_running in ((1, True), (0, False)):
+            with self.subTest(silence_timeout=silence_timeout, tlc_running=tlc_running):
+                root = self.tmp()
+                adapter = root / "adapter.sh"
+                adapter.write_text('#!/bin/sh\nprintf x >> "$COUNT_FILE"\nsleep 2\n')
+                adapter.chmod(0o755)
+                self.set_env("COUNT_FILE", str(root / "count"))
+                if tlc_running:
+                    _running_tlc_task(self, self.work_dir(), root / "turn.log")
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    rc, _text = phaselib.run_agent_blocking(
+                        adapter,
+                        "prompt",
+                        root / "turn.prompt.md",
+                        root / "turn.log",
+                        phase_key="bug_confirmation",
+                        work_dir=self.work_dir(),
+                        claude_alias="profile",
+                        silence_timeout=silence_timeout,
+                    )
+                self.assertEqual(rc, 0)
+                self.assertEqual((root / "count").read_text(), "x")
+                self.assertNotIn("no agent output", output.getvalue())
+
     def test_rate_limit_replay_preserves_exact_session_and_spent_retry_budgets(self) -> None:
         adapter = self.tmp() / "adapter.sh"
         count = self.tmp() / "count"
@@ -4081,7 +4191,7 @@ class TestRunAgentBlocking(PhaseCase):
             '[ "$(cat "$resume")" = "shared-session-789" ]\n'
             'cp "$prompt" "$CAPTURE_DIR/prompt-$attempt.md"\n'
             'cat "$resume" >> "$CAPTURE_DIR/sessions"\n'
-            'printf "attempt-%s\\n" "$attempt" > "$log"\n'
+            'printf "attempt-%s\\n" "$attempt" | tee "$log" > "${log%.log}.last-message.txt"\n'
             'case "$attempt" in\n'
             "  1) exit 74 ;;\n"
             "  2) exit 76 ;;\n"
@@ -4125,7 +4235,8 @@ class TestRunAgentBlocking(PhaseCase):
         self.assertEqual((first_rc, first_text), (quota.RATE_LIMIT_RC, "attempt-3\n"))
         self.assertEqual((second_rc, second_text), (POLICY_BLOCKED_RC, "attempt-4\n"))
         self.assertEqual(count.read_text(), "xxxx")
-        sleep.assert_called_once_with(phaselib._transient_resume_delay(1))
+        # Popen.wait(timeout=...) also sleeps while it polls the turn; count only the backoff.
+        self.assertEqual(sleep.call_args_list.count(mock.call(phaselib._transient_resume_delay(1))), 1)
         self.assertEqual(state.policy_attempt, 1)
         self.assertEqual(state.transient_attempt, 1)
         self.assertEqual(state.invocation_attempt, 4)
@@ -4154,7 +4265,7 @@ class TestRunAgentBlocking(PhaseCase):
             "esac; done\n"
             'if [ ! -f "$resume" ]; then printf "manual-session\n" > "$resume"; fi\n'
             'cp "$prompt" "$CAPTURE_DIR/prompt-$attempt.md"\n'
-            'printf "attempt-%s\n" "$attempt" > "$log"\n'
+            'printf "attempt-%s\n" "$attempt" | tee "$log" > "${log%.log}.last-message.txt"\n'
             'case "$attempt" in\n'
             "  1) exit 74 ;;\n"
             "  2) exit 76 ;;\n"
@@ -4362,7 +4473,7 @@ class TestRunAgentBlocking(PhaseCase):
             log_file.with_suffix(".last-message.txt").write_text("VERDICT: REPRODUCED\n")
             return _Result()
 
-        with mock.patch("specular.phaselib.subprocess.run", fake_run):
+        with mock.patch("specular.phaselib.subprocess.Popen", _completed_turn(fake_run)):
             rc, text = phaselib.run_agent_blocking(
                 adapter,
                 "prompt body",
@@ -4377,34 +4488,26 @@ class TestRunAgentBlocking(PhaseCase):
         self.assertEqual(text, "VERDICT: REPRODUCED\n")
         self.assertEqual(log_file.read_text(), "Codex CLI transcript\ncommand output\n")
 
-    def test_codex_missing_final_message_does_not_return_transcript(self) -> None:
-        adapter = self.tmp() / "codex.sh"
-        adapter.write_text("#!/bin/sh\nexit 0\n")
-        adapter.chmod(0o755)
-        prompt_file = self.tmp() / "prompt.md"
-        log_file = self.tmp() / "turn.log"
-
-        class _Result:
-            returncode = 0
-
-        def fake_run(_cmd: list[str], **_kwargs: Any) -> _Result:
-            log_file.write_text("successful CLI transcript without a final-message sidecar\n")
-            return _Result()
-
-        with mock.patch("specular.phaselib.subprocess.run", fake_run):
-            rc, text = phaselib.run_agent_blocking(
-                adapter,
-                "prompt body",
-                prompt_file,
-                log_file,
-                phase_key="bug_confirmation",
-                work_dir=self.work_dir(),
-                claude_alias="profile",
-            )
-
-        self.assertEqual(rc, 0)
-        self.assertEqual(text, "")
-        self.assertIn("successful CLI transcript", log_file.read_text())
+    def test_missing_final_message_never_returns_the_log(self) -> None:
+        for agent in ("claude-code", "codex"):
+            with self.subTest(agent=agent):
+                base = self.tmp()
+                log_file = base / "turn.log"
+                (base / "turn.last-message.txt").write_text("answer of an earlier turn\n")
+                adapter = base / f"{agent}.sh"
+                adapter.write_text(f"#!/bin/sh\nprintf 'running ls\\nVERDICT: MASKED\\n' > '{log_file}'\n")
+                adapter.chmod(0o755)
+                rc, text = phaselib.run_agent_blocking(
+                    adapter,
+                    "prompt body",
+                    base / "prompt.md",
+                    log_file,
+                    phase_key="bug_confirmation",
+                    work_dir=self.work_dir(),
+                    claude_alias="profile",
+                )
+                self.assertEqual((rc, text), (0, ""))
+                self.assertIn("VERDICT: MASKED", log_file.read_text())
 
     def test_codex_non_log_suffix_uses_bash_compatible_sidecar(self) -> None:
         adapter = self.tmp() / "codex.sh"
@@ -4422,7 +4525,7 @@ class TestRunAgentBlocking(PhaseCase):
             last_message_file.write_text("final answer\n")
             return _Result()
 
-        with mock.patch("specular.phaselib.subprocess.run", fake_run):
+        with mock.patch("specular.phaselib.subprocess.Popen", _completed_turn(fake_run)):
             rc, text = phaselib.run_agent_blocking(
                 adapter,
                 "prompt body",
@@ -6584,7 +6687,10 @@ class TestModelEffortForwarding(unittest.TestCase):
             captured.append(cmd)
             return _Result()
 
-        with tempfile.TemporaryDirectory() as d, mock.patch("specular.phaselib.subprocess.run", fake_run):
+        with (
+            tempfile.TemporaryDirectory() as d,
+            mock.patch("specular.phaselib.subprocess.Popen", _completed_turn(fake_run)),
+        ):
             dp = Path(d)
             phaselib.run_agent_blocking(
                 Path(f"/x/{adapter_name}.sh"),
@@ -6626,7 +6732,7 @@ class TestModelEffortForwarding(unittest.TestCase):
 
         with (
             tempfile.TemporaryDirectory() as d,
-            mock.patch("specular.phaselib.subprocess.run", return_value=_Result()),
+            mock.patch("specular.phaselib.subprocess.Popen", _completed_turn(lambda *_a, **_k: _Result())),
             mock.patch("specular.skill_refs.codex_plugin_status", return_value="enabled"),
         ):
             root = Path(d)

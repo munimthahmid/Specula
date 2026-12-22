@@ -26,4 +26,8 @@ Specular cannot read the Kiro account's usage, so it waits one hour after a rate
 
 A Kiro run loads the hooks, agents and MCP servers of the directory it runs in, including a `.kiro` directory that the analyzed repository ships, without asking. Run Specular only on repositories whose code you are willing to run, as with any agent. Your own steering files and global settings in `~/.kiro` also apply to every run.
 
-Specular's TLC task tools and context tools exist only for one run, and Kiro cannot add an MCP server for a single launch without writing a configuration file into the working directory or into your Kiro settings, so Specular does not give these tools to Kiro. Kiro runs TLC tasks with the equivalent shell scripts. In `--orchestration=single-session` and `--incremental` runs, Kiro therefore requests bug confirmation through a shell script, and Specular cannot compact its conversation; these runs have not been tested with Kiro CLI.
+Kiro runs TLC tasks through shell scripts. In `--orchestration=single-session` and `--incremental` runs, Kiro also uses a script to request bug confirmation or context compaction. Specular does not add temporary MCP servers to your Kiro settings or the repository.
+
+Context compaction requires Kiro CLI 3.12.0 or later. Specular asks Kiro to summarize the saved conversation in [untrusted mode](https://kiro.dev/docs/cli/acp/). This prevents the compaction process from starting hooks or configured MCP servers. If Kiro cannot require an existing session or does not support compaction, Specular skips the request. Specular only reports success when Kiro confirms a new summary for the same session.
+
+The usage file includes the credits Kiro reported for the chat turns before and after compaction. It does not include a separate charge for the summary.

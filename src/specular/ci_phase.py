@@ -6,9 +6,10 @@ import shlex
 from pathlib import Path
 
 from specular import ci_init, ci_result, ci_verdict, stop_gate
+from specular.adapters.utils.final_answer import last_message_path, read_answer
 from specular.ci_store import CIError, read_json
 from specular.context_control import CONFIRMATION_REQUEST
-from specular.phaselib import AgentFiles, Phase, Workspace, _last_message_path
+from specular.phaselib import AgentFiles, Phase, Workspace
 from specular.prompts import render
 from specular.skill_refs import prompt_skill_ids
 
@@ -53,6 +54,7 @@ class IncrementalPhase(Phase):
             )
         prompt = render(
             "incremental",
+            compaction=self._compaction_section("incremental-compaction"),
             skill=prompt_skill_ids("incremental-modeling"),
             target=target,
             old_source=inputs["old_source"],
@@ -91,12 +93,11 @@ class IncrementalPhase(Phase):
         for name in names:
             work = ws.work_dir(name)
             log = self.agent_files(ws, name)["log"]
-            response = _last_message_path(log) if adapter.stem == "codex" else log
             try:
-                if not ci_init._regular_file(work, response.name):
+                if not ci_init._regular_file(work, last_message_path(log).name):
                     raise CIError("missing current Agent final response")
                 expected = f"SPECULAR_INCREMENTAL_COMPLETE {ws.run_dir.name}"
-                if response.read_text(errors="replace").strip().splitlines()[-1:] != [expected]:
+                if read_answer(log).strip().splitlines()[-1:] != [expected]:
                     raise CIError("Agent did not report completion of the incremental workflow")
                 if any(
                     (work / "spec" / filename).exists()

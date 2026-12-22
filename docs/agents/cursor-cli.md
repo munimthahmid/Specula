@@ -26,6 +26,8 @@ Specular checks your Cursor plan usage only when `SPECULAR_CURSOR_QUOTA=on` is s
 
 ## Other notes
 
+In single-session and incremental CI runs, Cursor can request bug confirmation. Specular does not offer `request_context_compaction` to Cursor because it cannot compact a Cursor chat on demand.
+
 Cursor applies the User Rules of your Cursor account (Cursor Settings, Rules) and any Team Rules set by your team's administrators to every Specular run. They are stored with the account, so they apply on every machine where you are logged in, and Specular cannot turn them off. A rule meant for interactive use can change Specular's results; for example, a rule asking for replies in another language makes the agents write their confirmation reports in that language. Review these rules before a run.
 
 Cursor keeps chats and other state under `~/.cursor` for every directory it runs in, including the temporary directories Specular uses for bug confirmation. Specular does not remove them, so you may want to clean `~/.cursor` from time to time.

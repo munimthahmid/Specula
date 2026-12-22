@@ -73,6 +73,8 @@ class Prior:
     novelty: str  # NEW, PARTIALLY KNOWN, KNOWN or UNKNOWN
     url: str | None = None
     fixed: bool | None = None
+    known_part: str | None = None  # for PARTIALLY KNOWN, in the agent's words
+    new_part: str | None = None
 
 
 @dataclass(frozen=True)
@@ -530,6 +532,9 @@ def render_confirmation(name: str, report: str, view: FindingsView) -> str:
         lines += ["", f"## {_bug_heading(f)}", ""]
         if f.prior and f.prior.novelty in {"KNOWN", "PARTIALLY KNOWN"}:
             lines += [f"**Prior report** · {_prior_label(f.prior)}", ""]
+            for label, part in (("Already known", f.prior.known_part), ("New here", f.prior.new_part)):
+                if part:
+                    lines += [f"**{label}** · {_inline_prose(_references(part, labels))}", ""]
         if f.caveat:
             lines += [f"**Conditions** · {_inline(f.caveat)}", ""]
         details = _bug_details(entries.get(f.entry, ("", ""))[1], labels)
@@ -766,12 +771,67 @@ def _issue_record(read: Reader, work_dir: Path, finding_id: str) -> dict[str, ob
     return data
 
 
+_INLINE_CODE_RE = re.compile(r"(?<!`)(`+)(?!`).+?(?<!`)\1(?!`)")
+_CLAIM_FIELD_RE = re.compile(r"(?i)(?<![^\s(;,])[*_]*(cite|known|new|fix[- ]status)[*_]*:[*_]*")
+# A blank line, or the start of a bullet, heading, table, quote or verdict.
+_NEW_BLOCK_RE = re.compile(r"(?i)[ \t]*(?:$|[\r\n]|[-*+#>|]|VERDICT[ \t]*:)")
+
+
+def _unclosed(text: str) -> bool:
+    depth = 0
+    for char in text:
+        if char == "(":
+            depth += 1
+        elif char == ")" and depth:
+            depth -= 1
+    return depth > 0
+
+
+def _claim_parts(details: str) -> tuple[str | None, str | None]:
+    """The known and new parts of ``(cite: …; known: …; new: …)``.
+
+    Both are free text. When it is unclear where a part starts or ends, return
+    neither: a missing part is better than one under the wrong label.
+    """
+    details = details.strip()
+    # Labels and parentheses inside code belong to the text. Positions stay the same.
+    prose = _INLINE_CODE_RE.sub(lambda code: "x" * len(code[0]), details)
+    start, end = 0, len(details)
+    if prose.startswith("("):
+        # The last unmatched parenthesis closes the claim; a note may follow it.
+        start, end, depth = 1, 0, 0
+        for index, char in enumerate(prose[1:], 1):
+            if char == "(":
+                depth += 1
+            elif char == ")" and depth:
+                depth -= 1
+            elif char == ")":
+                end = index
+        if not end:
+            return None, None
+    fields = list(_CLAIM_FIELD_RE.finditer(prose, start, end))
+    names = [field[1].lower() for field in fields]
+    if not fields or names.count("known") > 1 or names.count("new") > 1:
+        return None, None
+    # A label right after a word, as in "the flag new: true", may belong to the text.
+    if any(re.search(r"\w[ \t]*$", prose[start : field.start()]) for field in fields):
+        return None, None
+    ends = [field.start() for field in fields[1:]] + [end]
+    # An unclosed parenthesis means a label inside it cut the part short.
+    if any(_unclosed(prose[field.end() : stop]) for field, stop in zip(fields, ends, strict=True)):
+        return None, None
+    parts = {
+        name: details[field.end() : stop].strip(" \t;,") for name, field, stop in zip(names, fields, ends, strict=True)
+    }
+    return parts.get("known") or None, parts.get("new") or None
+
+
 def prior_report(block: str) -> Prior | None:
     """The entry's last Novelty claim: NEW, PARTIALLY KNOWN with its citation, or KNOWN with its citation and fix status."""
-    claims = re.findall(r"(?im)^\s*-?\s*\*\*Novelty\*\*:\s*([^\r\n]+)", block)
+    claims = list(re.finditer(r"(?im)^\s*-?\s*\*\*Novelty\*\*:\s*([^\r\n]+)", block))
     if not claims:
         return None
-    claim = claims[-1]
+    claim = claims[-1][1]
     match = re.match(r"\s*(NEW|KNOWN|UNKNOWN|PARTIALLY[ -]KNOWN)(?:-(fixed|unfixed))?\b", claim, re.IGNORECASE)
     if match is None:
         return None
@@ -783,7 +843,12 @@ def prior_report(block: str) -> Prior | None:
     url = next((u for u in urls if re.search(r"/(?:issues|pull)/\d+$", u)), urls[0] if urls else None)
     if novelty == "PARTIALLY KNOWN":
         # Confirmation counts a partial claim without a citation as UNKNOWN; so does the summary.
-        return Prior(novelty, url) if re.search(r"(?i)cite:\s*\S", claim) else Prior("UNKNOWN")
+        if not re.search(r"(?i)cite:\s*\S", claim):
+            return Prior("UNKNOWN")
+        if not _NEW_BLOCK_RE.match(re.sub(r"^\r?\n", "", block[claims[-1].end() :])):
+            return Prior(novelty, url)  # the claim continues on the next line, so its parts are cut off
+        known, new = _claim_parts(claim[match.end() :])
+        return Prior(novelty, url, known_part=known, new_part=new)
     if not url and re.search(r"(?i)cite:\s*run/", claim):
         # A previous Specular run provides no evidence of an upstream report.
         return Prior("UNKNOWN")
@@ -825,10 +890,24 @@ def _rank(finding: Finding) -> tuple[int, int, int]:
     return severity, ("REPRODUCED", "ENV_LIMITED", "MASKED").index(finding.status), finding.entry
 
 
+def _escape(text: str) -> str:
+    return text.replace("\\", "\\\\").replace("<", "&lt;").replace("[", "\\[").replace("]", "\\]")
+
+
 def _inline(text: str) -> str:
     """One line of reader text: no raw HTML, links, headings or table breaks."""
-    one_line = " ".join(text.split())
-    return one_line.replace("\\", "\\\\").replace("<", "&lt;").replace("[", "\\[").replace("]", "\\]")
+    return _escape(" ".join(text.split()))
+
+
+def _inline_prose(text: str) -> str:
+    """Like ``_inline``, but code such as ``List<T>`` stays exactly as written, since escapes show literally there."""
+    line = re.sub(r"[\r\n]+", " ", text.strip())
+    pieces: list[str] = []
+    start = 0
+    for code in _INLINE_CODE_RE.finditer(line):
+        pieces += [_escape(re.sub(r"\s+", " ", line[start : code.start()])), code[0]]
+        start = code.end()
+    return "".join([*pieces, _escape(re.sub(r"\s+", " ", line[start:]))])
 
 
 def _cell(text: str) -> str:

@@ -522,6 +522,60 @@ class TestRunMetaAndAttach(EnvIsolatedCase):
 
         self.assertEqual(resumed._manual_launch_cwd, launch_cwd.resolve())
 
+    def test_attach_may_change_the_silence_timeout_and_later_attaches_keep_it(self) -> None:
+        root = self.tmp()
+        first = self._pipeline(["--run-id=silence", "--silence-timeout=0", "foo|o/r|Go|ref"], root)
+        self._seed_active_turn(first)
+        assert first.run_dir is not None
+        self.assertEqual(resumelib.load_configuration(first.run_dir)["silence_timeout"], 0)
+
+        restored = pl.Pipeline()
+        self.assertIsNone(restored.parse_args(["--run-id=silence"]))
+        self.assertIsNone(restored.resolve_run_dir())
+        self.assertEqual(restored.silence_timeout, 0)
+
+        changed = pl.Pipeline()
+        self.assertIsNone(changed.parse_args(["--run-id=silence", "--silence-timeout=30"]))
+        self.assertIsNone(changed.resolve_run_dir())
+        self.assertEqual(changed.silence_timeout, 30)
+
+        later = pl.Pipeline()
+        self.assertIsNone(later.parse_args(["--run-id=silence"]))
+        self.assertIsNone(later.resolve_run_dir())
+        self.assertEqual(later.silence_timeout, 30)
+
+    def test_attach_keeps_the_phase_time_limits_or_replaces_all_of_them(self) -> None:
+        root = self.tmp()
+        first = self._pipeline(
+            ["--run-id=limits", "--phase-time-limit=harness=120,validate=600", "foo|o/r|Go|ref"], root
+        )
+        self._seed_active_turn(first)
+
+        def attach(*options: str) -> tuple[int | None, dict[str, int]]:
+            p = pl.Pipeline()
+            self.assertIsNone(p.parse_args(["--run-id=limits", *options]))
+            return p.resolve_run_dir(), p.phase_time_limits
+
+        self.assertEqual(attach(), (None, {"harness": 120, "validate": 600}))
+        self.assertEqual(attach("--phase-time-limit=harness=200"), (None, {"harness": 200}))
+        self.assertEqual(attach(), (None, {"harness": 200}))
+        # A wrong name is refused before --fresh-context drops the unfinished conversation.
+        self.assertEqual(attach("--fresh-context", "--phase-time-limit=main=5")[0], 1)
+        self.assertEqual(attach(), (None, {"harness": 200}))
+        # So it is on a run without a saved configuration to restore.
+        assert first.run_dir is not None
+        resumelib.config_path(first.run_dir).unlink()
+        self.assertEqual(attach("--fresh-context", "--phase-time-limit=main=5")[0], 1)
+
+    def test_attach_through_the_environment_accepts_the_phases_of_the_saved_run(self) -> None:
+        root = self.tmp()
+        first = self._pipeline(["--run-id=ambient", "--orchestration=single-session", "foo|o/r|Go|ref"], root)
+        for value, code in (("main=60", None), ("harness=60", 1)):
+            with self.subTest(value=value), mock.patch.dict(os.environ, {"SPECULAR_RUN_DIR": str(first.run_dir)}):
+                p = pl.Pipeline()
+                self.assertIsNone(p.parse_args([f"--phase-time-limit={value}", "foo|o/r|Go|ref"]))
+                self.assertEqual(p.resolve_run_dir(), code)
+
     def test_fresh_context_restores_omitted_run_config_and_allows_override(self) -> None:
         root = self.tmp()
         first = self._pipeline(

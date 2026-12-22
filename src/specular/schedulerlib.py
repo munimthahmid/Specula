@@ -503,6 +503,13 @@ class Scheduler:
             self._write_status(idx, "dry-run")
             return
 
+        try:
+            self._launch(idx, name, cmd, task_log)
+        except Exception as exc:
+            self._write_status(idx, "failed")
+            self.log(f"FAIL  #{idx + 1} {name}  (launch error: {type(exc).__name__}: {exc})")
+
+    def _launch(self, idx: int, name: str, cmd: list[str], task_log: str) -> None:
         max_retries = 3
         for attempt in range(1, max_retries + 1):
             start_ts = int(time.time())

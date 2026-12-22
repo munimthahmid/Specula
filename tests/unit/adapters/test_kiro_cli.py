@@ -17,10 +17,12 @@ from pathlib import Path
 
 import pytest
 
+from specular import context_runner
 from specular.adapters.utils.event_stream import parse_events, stream_events
 from specular.adapters.utils.policy import POLICY_BLOCKED_RC
 from specular.adapters.utils.transient import TRANSIENT_FAILURE_RC
 from specular.adapters.utils.usage import UsageTotals
+from specular.context_control import CONFIRMATION_YIELD_RC
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 ADAPTER_SH = REPO_ROOT / "scripts/launch/adapters/kiro-cli.sh"
@@ -350,6 +352,86 @@ def test_invocation_rules_resume_and_usage(tmp_path: Path) -> None:
     assert recorded["argv"][recorded["argv"].index("--resume-id") + 1] == SESSION
     assert "--resume" not in recorded["argv"]
     assert recorded["stdin"].count("NEVER SKIP CHECKS") == 1
+
+
+def test_old_kiro_does_not_offer_compaction(tmp_path: Path) -> None:
+    bin_dir, capture = tmp_path / "bin", tmp_path / "capture.json"
+    _recording_cli(bin_dir, capture)  # Kiro CLI 3.7.1
+    env = _env(
+        tmp_path,
+        bin_dir,
+        SPECULAR_PHASE="main",
+        SPECULAR_CONTEXT_REQUEST=str(tmp_path / "request.json"),
+        SPECULAR_CONTEXT_PYTHON=sys.executable,
+        SPECULAR_ROOT=str(REPO_ROOT),
+    )
+    result = _run(["--prompt=Start", f"--log={tmp_path / 'agent.log'}"], env, tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(capture.read_text())["stdin"] == "Start"
+
+
+@pytest.mark.parametrize("phase", ["main", "incremental"])
+def test_kiro_compaction_resumes_the_same_chat_and_keeps_credits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phase: str
+) -> None:
+    _fake_cli(
+        tmp_path / "bin",
+        """
+import subprocess
+sid = "sess_original"
+if sys.argv[1] == "acp":
+    for line in sys.stdin:
+        msg = json.loads(line)
+        if msg["method"] == "initialize":
+            features = {"strictSessionLoad": True, "extensionMethods": ["_kiro/session/compact"]}
+            result = {"agentCapabilities": {"loadSession": True, "_meta": {"kiro": features}}}
+        elif msg["method"] == "session/load":
+            assert msg["params"]["sessionId"] == sid
+            result = {"_meta": {"id": sid}}
+        else:
+            assert msg["method"] == "_kiro/session/compact" and msg["params"]["sessionId"] == sid
+            update = {"sessionUpdate": "session_info_update", "_meta": {"kiro": {"kind": "summarization_completed"}}}
+            print(json.dumps({"method": "session/update", "params": {"sessionId": sid, "update": update}}))
+            result = {"success": True}
+        print(json.dumps({"id": msg["id"], "result": result}), flush=True)
+    sys.exit(0)
+prompt = sys.stdin.read()
+assert "request_context_compaction" not in prompt
+if "--resume-id" in sys.argv:
+    assert sys.argv[sys.argv.index("--resume-id") + 1] == sid
+    assert "saved handoff.md" in prompt and "completed" in prompt
+    text = "DONE"
+else:
+    # Run the exact command from the prompt, with no python3 on the agent's PATH.
+    command, = (line for line in prompt.splitlines() if 'request.py" "<handoff-path>"' in line)
+    command = command.replace("<handoff-path>", "saved handoff.md")
+    response = subprocess.check_output(["/bin/sh", "-c", command], env={**os.environ, "PATH": ""})
+    request = json.loads(response)
+    assert request["status"] == "requested"
+    text = request["instruction"].split("exactly: ")[-1]
+update = {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}}
+print(json.dumps({"type": "sessionUpdate", "data": {"sessionId": sid, "update": update}}))
+print(json.dumps({"type": "metadata", "data": {"sessionId": sid, "meteringUsage": [{"unit": "credit", "value": 0.25}]}}))
+print(json.dumps({"type": "runFinished", "data": {"sessionId": sid, "status": "success", "finalText": text}}))
+""",
+        version="kiro-cli 3.13.0",
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PATH", str(tmp_path / "bin") + os.pathsep + os.environ["PATH"])
+    monkeypatch.setenv("SPECULAR_PHASE", phase)
+    root = tmp_path / "Specular tools"
+    root.symlink_to(REPO_ROOT, target_is_directory=True)
+    monkeypatch.setenv("SPECULAR_ROOT", str(root))
+    monkeypatch.setenv("SPECULAR_WORK_DIR", str(tmp_path))
+    (tmp_path / "saved handoff.md").write_text("Next: validate the model.")
+    args = ["--prompt=Start", f"--log={tmp_path / 'agent.log'}", f"--resume-state={tmp_path / 'resume.json'}"]
+    expected = CONFIRMATION_YIELD_RC if phase == "main" else 0
+    assert context_runner.run(ADAPTER_SH, args) == expected
+    assert (tmp_path / "agent.log").read_text().strip() == "DONE"
+    usage = json.loads((tmp_path / "agent.usage.json").read_text())
+    assert usage["session_id"] == "sess_original"
+    assert usage["credits"] == 0.5 and usage["usage_complete"] is False
+    assert usage["usage"]["total_tokens"] is None and usage["total_cost_usd"] is None
 
 
 def test_resume_into_a_different_session_fails(tmp_path: Path) -> None:

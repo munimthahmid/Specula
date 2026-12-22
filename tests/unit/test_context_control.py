@@ -7,6 +7,7 @@ import contextlib
 import importlib
 import json
 import os
+import subprocess
 import sys
 import urllib.request
 from pathlib import Path
@@ -87,12 +88,45 @@ def test_confirmation_request_uses_existing_inputs_and_requires_incremental_scop
         control.request_confirmation()
 
 
+@pytest.mark.parametrize(
+    "agent", ["cursor-cli", "kiro-cli", "claude-code", "pi", "codex", "agy", "copilot-cli", "opencode"]
+)
+@pytest.mark.parametrize("phase", ["main", "incremental"])
+def test_prompt_only_describes_the_available_compaction_method(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, agent: str, phase: str
+) -> None:
+    from specular.ci_phase import IncrementalPhase
+    from specular.phaselib import Workspace
+    from specular.single_session import SingleSessionPhase
+
+    monkeypatch.delenv("SPECULAR_SANDBOX", raising=False)
+    ws = Workspace(["project"], run_dir=tmp_path)
+    ws.work_dir("project").mkdir(parents=True)
+    control.write_json(tmp_path / "ci-input.json", {"old_source": "old", "old_model": "model"})
+    launcher = SingleSessionPhase() if phase == "main" else IncrementalPhase()
+    launcher._agent = agent
+    prompt = launcher.build_prompt(ws, "project")
+    assert control.CONFIRMATION_TOOL in prompt
+    assert '"$SPECULAR_CONTEXT_PYTHON" "$SPECULAR_ROOT/tools/context_control/request.py" --confirm' in prompt
+    assert (control.TOOL_NAME in prompt) == (agent not in {"cursor-cli", "kiro-cli"})
+    assert ("the compaction command" in prompt) == (agent == "kiro-cli")
+    if agent == "cursor-cli":
+        assert "## Preserve Context" not in prompt
+    if agent == "codex":
+        launcher._codex_profile = "work"
+        assert control.TOOL_NAME not in launcher.build_prompt(ws, "project")
+    if agent == "claude-code":
+        monkeypatch.setenv("SPECULAR_SANDBOX", "on")
+        assert control.TOOL_NAME not in launcher.build_prompt(ws, "project")
+
+
 @pytest.mark.asyncio
 async def test_mcp_discovery_and_real_tool_call(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     from mcp import ClientSession, StdioServerParameters
     from mcp.client.stdio import stdio_client
 
     work = configure(monkeypatch, tmp_path)
+    monkeypatch.setenv("SPECULAR_CONTEXT_AGENT", "agy")
     (work / "handoff.md").write_text("Unresolved evidence stays unresolved.")
     server = Path(control.__file__).resolve().parents[2] / "tools/context_control/mcp_server.py"
     params = StdioServerParameters(command=sys.executable, args=[str(server)], env=dict(os.environ))
@@ -103,6 +137,71 @@ async def test_mcp_discovery_and_real_tool_call(monkeypatch: pytest.MonkeyPatch,
         result = await session.call_tool(control.TOOL_NAME, {"handoff_path": "handoff.md"})
         assert not result.isError
     assert json.loads((tmp_path / "request.json").read_text())["handoff_path"] == str(work / "handoff.md")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["main", "incremental"])
+async def test_cursor_offers_confirmation_without_compaction(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, phase: str
+) -> None:
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+    from test_single_session import write_valid_outputs
+
+    from specular.adapters import cursor_cli
+
+    work = configure(monkeypatch, tmp_path)
+    monkeypatch.setenv("SPECULAR_PHASE", phase)
+    write_valid_outputs(work)
+    (work / "handoff.md").write_text("Next: validation.")
+    env = runner.tool_environment(tmp_path, work, Path(sys.executable), "cursor-cli")
+    server = cursor_cli._run_servers(env)["specular_context"]
+    params = StdioServerParameters.model_validate(server)
+    async with stdio_client(params) as (reader, writer), ClientSession(reader, writer) as session:
+        await session.initialize()
+        assert [tool.name for tool in (await session.list_tools()).tools] == [control.CONFIRMATION_TOOL]
+        refused = await session.call_tool(control.TOOL_NAME, {"handoff_path": "handoff.md"})
+        assert refused.isError
+        assert not (tmp_path / "request.json").exists()
+        result = await session.call_tool(control.CONFIRMATION_TOOL, {})
+    assert not result.isError
+    assert json.loads((tmp_path / "request.json").read_text())["action"] == "confirm"
+
+
+@pytest.mark.parametrize("agent", ["cursor-cli", "unknown"])
+def test_unsupported_compaction_script_does_not_yield(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, agent: str
+) -> None:
+    work = configure(monkeypatch, tmp_path)
+    monkeypatch.setenv("SPECULAR_CONTEXT_AGENT", agent)
+    (work / "handoff.md").write_text("Next: validation.")
+    script = runner.ROOT / "tools/context_control/request.py"
+    result = subprocess.run([sys.executable, str(script), "handoff.md"], capture_output=True, text=True, timeout=30)
+    assert result.returncode != 0
+    assert f"Native compaction is not available for {agent}" in result.stderr
+    assert not (tmp_path / "request.json").exists()
+
+
+@pytest.mark.parametrize(
+    ("agent", "argument"), [("pi", "handoff.md"), ("kiro-cli", "handoff.md"), ("kiro-cli", "--confirm")]
+)
+def test_request_script_dispatches_supported_actions(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, agent: str, argument: str
+) -> None:
+    work = configure(monkeypatch, tmp_path)
+    monkeypatch.setenv("SPECULAR_CONTEXT_AGENT", agent)
+    (work / "handoff.md").write_text("Next: validation.")
+    (work / "modeling-brief.md").write_text("## Scenario 1")
+    (work / "spec").mkdir()
+    (work / "spec/bug-report.md").write_text("No MC violation.")
+    script = runner.ROOT / "tools/context_control/request.py"
+    result = subprocess.run([sys.executable, str(script), argument], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+    request = json.loads((tmp_path / "request.json").read_text())
+    if argument == "handoff.md":
+        assert request["handoff_path"] == str(work / "handoff.md")
+    else:
+        assert request["action"] == "confirm"
 
 
 @pytest.mark.asyncio
@@ -171,7 +270,8 @@ def test_internal_yield_compacts_and_continues_original_session(
         " (work/'ci-context.md').write_text('Unresolved cex: do not mark passed.')\n"
         " request_compaction('ci-context.md')\n"
         " response='SPECULAR_CONTEXT_YIELD '+os.environ['SPECULAR_CONTEXT_TOKEN']\n"
-        "log.write_text(response+'\\n'); log.with_suffix('.last-message.txt').write_text(response+'\\n')\n"
+        # The log can end with a CLI warning after the answer.
+        "log.write_text(response+'\\n'+('' if second else 'CLI warning\\n')); log.with_suffix('.last-message.txt').write_text(response+'\\n')\n"
         f"log.with_suffix('.usage.json').write_text(json.dumps({{'agent':{agent!r},'session_id':'original-session','total_cost_usd':2.0 if second else 1.0,'usage':{{'total_tokens':200 if second else 100,'cached_input_tokens':20 if second else 10}}}}))\n"
         f"raise SystemExit(9 if second and {native_failure!r} else 0)\n"
     )
@@ -288,13 +388,14 @@ def test_round_without_a_usage_file_does_not_count_the_round_before_it_again(
         "from specular.context_control import request_compaction\n"
         "opts=dict(x[2:].split('=',1) for x in sys.argv[1:] if x.startswith('--') and '=' in x)\n"
         "work=Path(os.environ['SPECULAR_WORK_DIR']); log=Path(opts['log']); resume=Path(opts['resume-state'])\n"
+        "answer=log.with_suffix('.last-message.txt')\n"
         "if resume.exists():\n"
-        " log.write_text('SPECULAR_INCREMENTAL_COMPLETE test-run\\n')\n"  # The second launch writes no usage.
+        " answer.write_text('SPECULAR_INCREMENTAL_COMPLETE test-run\\n')\n"  # The second launch writes no usage.
         " raise SystemExit(0)\n"
         f"resume.write_text(json.dumps({{'adapter':{agent!r},'session_id':'original-session','cwd':{str(tmp_path)!r}}}))\n"
         "(work/'ci-context.md').write_text('Pending')\n"
         "request_compaction('ci-context.md')\n"
-        "log.write_text('SPECULAR_CONTEXT_YIELD '+os.environ['SPECULAR_CONTEXT_TOKEN']+'\\n')\n"
+        "answer.write_text('SPECULAR_CONTEXT_YIELD '+os.environ['SPECULAR_CONTEXT_TOKEN']+'\\n')\n"
         f"log.with_suffix('.usage.json').write_text(json.dumps({{'agent':{agent!r},'session_id':'original-session',"
         "'total_cost_usd':1.0,'usage':{'total_tokens':100,'cached_input_tokens':0}}))\n"
     )
@@ -401,7 +502,7 @@ def mock_process(monkeypatch: pytest.MonkeyPatch, handler: Any) -> tuple[list[li
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("sandbox", ["on", "On", "off", ""])
-@pytest.mark.parametrize("agent", ["agy", "claude-code", "codex", "copilot-cli", "opencode", "pi"])
+@pytest.mark.parametrize("agent", ["agy", "claude-code", "codex", "copilot-cli", "kiro-cli", "opencode", "pi"])
 async def test_compactor_never_starts_a_sandboxed_cli_outside_the_sandbox(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -417,14 +518,14 @@ async def test_compactor_never_starts_a_sandboxed_cli_outside_the_sandbox(
 
         return run
 
-    for name in ("agy", "claude", "codex", "copilot", "opencode", "pi"):
+    for name in ("agy", "claude", "codex", "copilot", "kiro", "opencode", "pi"):
         monkeypatch.setattr(native, name, compactor(name))
     monkeypatch.setenv("SPECULAR_SANDBOX", sandbox)
     state = {"adapter": agent, "session_id": "original", "cwd": str(tmp_path)}
 
     result = await native.compact(state, tmp_path / "log")
 
-    if sandbox.lower() == "on" and agent in ("agy", "claude-code", "codex", "copilot-cli", "opencode"):
+    if sandbox.lower() == "on" and agent in ("agy", "claude-code", "codex", "copilot-cli", "opencode", "pi"):
         note = f"SPECULAR_SANDBOX=on, and compacting would start {agent} outside the sandbox"
         assert result == {"status": "skipped", "error": note}
         assert started == []
@@ -643,6 +744,105 @@ async def test_agy_compaction_failures_are_reported(
     agy_stream(monkeypatch, events)
     with pytest.raises(RuntimeError, match=message):
         await native.agy({"session_id": "original"}, tmp_path / "log")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    [
+        "unsupported",
+        "no-strict-load",
+        "null-capabilities-meta",
+        "no-echo",
+        "null-load-meta",
+        "null-update-meta",
+        "wrong-session",
+        "wrong-top-level-id",
+        "rejected",
+        "failed",
+        "no-op",
+        "delayed-first-event",
+        "delayed-completion",
+        "early",
+        "late",
+    ],
+)
+async def test_kiro_needs_a_new_summary_in_the_existing_session(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, case: str
+) -> None:
+    monkeypatch.setattr("specular.adapters.kiro_cli.supports_compaction", lambda: True)
+    if case in ("no-op", "delayed-completion"):
+        monkeypatch.setattr(native, "KIRO_FIRST_EVENT_TIMEOUT", 0.05)
+    method = "_kiro/session/compact"
+    state = {"adapter": "kiro-cli", "session_id": "original", "cwd": str(tmp_path)}
+
+    def update(kind: str, session: str = "original", *, replay: bool = False) -> dict[str, Any]:
+        meta = {"kind": kind, "replay": replay, "conversationSummary": "private text"}
+        body = {"sessionUpdate": "session_info_update", "_meta": {"kiro": meta}}
+        return {"method": "session/update", "params": {"sessionId": session, "update": body}}
+
+    def handler(message: dict[str, Any]) -> list[dict[str, Any]]:
+        assert message["jsonrpc"] == "2.0"
+        key = message["id"]
+        if message["method"] == "initialize":
+            features = {
+                "extensionMethods": [] if case == "unsupported" else [method],
+                "strictSessionLoad": case != "no-strict-load",
+            }
+            caps = {"loadSession": True, "_meta": None if case == "null-capabilities-meta" else {"kiro": features}}
+            return [{"id": key, "result": {"agentCapabilities": caps}}]
+        if message["method"] == "session/load":
+            assert message["params"] == {
+                "sessionId": "original",
+                "cwd": str(tmp_path),
+                "mcpServers": [],
+                "_meta": {"kiro": {"requireExisting": True}},
+            }
+            loaded: dict[str, Any] = {"_meta": {"id": "original"}}
+            if case == "no-echo":
+                loaded = {}
+            elif case == "null-load-meta":
+                loaded = {"_meta": None}
+            elif case == "wrong-session":
+                loaded["_meta"]["id"] = "other"
+            elif case == "wrong-top-level-id":
+                loaded["sessionId"] = "other"
+            return [update("summarization_completed"), {"id": key, "result": loaded}]
+        assert message["method"] == method and message["params"] == {"sessionId": "original"}
+        reply = {"id": key, "result": {"success": case != "rejected"}}
+        if case == "no-op":
+            return [update("summarization_completed", "other"), update("summarization_completed", replay=True), reply]
+        done = update("summarization_failed" if case == "failed" else "summarization_completed")
+        if case in ("delayed-first-event", "delayed-completion"):
+            # Exercise both a first event after the old two-second limit and a
+            # completion after the first-event deadline once work has started.
+            delay = 2.2 if case == "delayed-first-event" else 0.15
+            asyncio.get_running_loop().call_later(delay, inputs[0].output.feed_data, (json.dumps(done) + "\n").encode())
+            return [reply] if case == "delayed-first-event" else [update("summarization_started"), reply]
+        if case == "null-update-meta":
+            unrelated = {"sessionUpdate": "session_info_update", "_meta": None, "title": "New title"}
+            return [reply, {"method": "session/update", "params": {"sessionId": "original", "update": unrelated}}, done]
+        return [update("summarization_started"), *([reply, done] if case == "late" else [done, reply])]
+
+    commands, inputs = mock_process(monkeypatch, handler)
+    if case in ("wrong-session", "wrong-top-level-id", "rejected", "failed"):
+        with pytest.raises(RuntimeError, match="Kiro"):
+            await native.compact(state, tmp_path / "log")
+        if case in ("wrong-session", "wrong-top-level-id"):
+            assert len(inputs[0].messages) == 2
+        return
+    result = await native.compact(state, tmp_path / "log")
+    assert commands == [["kiro-cli", "acp", "--agent-engine", "v3", "--workspace-trust", "untrusted"]]
+    if case in ("unsupported", "no-strict-load", "null-capabilities-meta"):
+        assert len(inputs[0].messages) == 1
+        assert result["status"] == "skipped"
+    elif case == "no-op":
+        assert result["status"] == "skipped"
+    else:
+        assert result == {
+            "status": "completed",
+            "evidence": {"sessionId": "original", "kind": "summarization_completed"},
+        }
 
 
 @pytest.mark.asyncio

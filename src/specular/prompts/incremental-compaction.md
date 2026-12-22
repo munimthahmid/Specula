@@ -1,0 +1,1 @@
+If this session provides {{method}}, you can request compaction during long conversations. Follow the skill's context-preservation guidance. Use {{method}} with the saved handoff path. The controller resumes this same session. This pause does not complete the workflow or require final reports.

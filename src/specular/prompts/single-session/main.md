@@ -24,17 +24,13 @@ Complete these stages in order. Each stage has an installed Specular skill, the 
 
 Set the top-level boolean `workflow_complete` in `spec/findings.json` to true only after finishing all required checks on the current model. While validation is incomplete, use false and document the remaining checks in `spec/bug-report.md`.
 
-When validation is complete and `spec/bug-report.md` and `spec/findings.json` are current, wait for every background job you started and collect its results, and check the work against the Target-Specific Instructions at the end of this prompt, if any; they stay in effect for the whole session, including after compaction and in repair rounds. Then call the `request_bug_confirmation` tool. If the tool is unavailable, run `python3 "$SPECULAR_ROOT/tools/context_control/request.py" --confirm`. Follow the returned yield instruction exactly.
+When validation is complete, update `spec/bug-report.md` and `spec/findings.json`. Wait for every background job you started. Collect the results. If applicable, check the work against the Target-Specific Instructions at the end of this prompt. They apply throughout the session, including after compaction and in repair rounds.
+
+Call the `request_bug_confirmation` tool. If the tool is unavailable, run `"$SPECULAR_CONTEXT_PYTHON" "$SPECULAR_ROOT/tools/context_control/request.py" --confirm`. Follow the returned yield instruction exactly.
 
 Specular then pauses this session and confirms each finding in a separate clean context. Formal confirmation is Specular's: do not start confirmation agents, and do not write confirmation verdicts, `confirmed-bugs.md`, `.confirmed-bugs.md`, `.bug-severity.md`, or `summary.md`. Building the system and running small probe programs to test hypotheses during analysis and validation is part of the skills' methodology and expected. If confirmation returns repair requests, Specular resumes this same session with instructions: repair, revalidate, and request confirmation again. Otherwise this session's work is complete.
 
-## Preserve Context
-
-You may call `request_context_compaction` when a coherent unit of work has reached a stable stopping point (typically a completed stage, or a completed repair and revalidation batch), its essential state fits in a brief handoff, and there has been substantive progress since the previous compaction. Do not wait for a full context window, and do not compact at every stage by default. Do not interrupt an active derivation or counterexample diagnosis to compact. When repeated attempts make no progress, diagnose the stall instead of using compaction as a reset.
-
-Before requesting compaction, update the actual artifacts and write a short handoff, such as `{{work_dir}}/.context-control/main-context.md`. Record the current stage, important modeling decisions and their evidence paths, failed approaches and why they failed, valid versus invalidated checks, unresolved counterexamples, pending work, and the next step. Drop repetitive exploration, but keep uncertain items marked as unresolved. Collect outstanding tool results first; terminal handles may not survive the pause. Then call the tool with the handoff path and follow its yield instruction. This pause is not completion. After continuation, read the handoff first and reopen other evidence only as needed. If the tool is absent or compaction fails, continue without requesting it again.
-
-Confirmation can take a long time. Compacting just before you request confirmation is recommended, because it makes resuming after confirmation cheaper.
+{{compaction}}
 
 ## If You Cannot Finish
 

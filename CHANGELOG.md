@@ -8,9 +8,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Use `specular run --checker=manyan` to model check with [Manyan](docs/Usage.md#manyan). Specular installs it as a dependency.
 - Use `specular run --checker=apalache-mc` for [bounded symbolic checks with Apalache](docs/Usage.md#apalache).
 - Use `specular run --checker=warpspec` for experimental [WarpSpec](docs/Usage.md#warpspec) model checking and simulation. TLC remains the default.
-- The optional agent sandbox (`SPECULAR_SANDBOX=on`) now also supports OpenCode.
+- Use `specular run --checker=statehound` for experimental [Statehound](docs/Usage.md#statehound) model checking and simulation.
+- Use `specular run --checker=irontla` for experimental [IronTLA](docs/Usage.md#irontla) model checking and simulation.
+- The optional agent sandbox (`SPECULAR_SANDBOX=on`) now also supports OpenCode and Pi.
+- An agent that prints nothing for `--silence-timeout` minutes, for example while a test waits on standard input, is now stopped and its session resumed, at most 3 times. An agent is not stopped while a TLC task it started is running. Set the limit with `--silence-timeout=MIN` (default `70`), also when attaching with `--run-id`; `--silence-timeout=0` turns it off.
+- `--phase-time-limit=PHASE=MIN,...` stops a run when a phase takes too long, for example because its agent keeps working after its outputs are done. It prints how to continue the run. There is no limit by default.
 
 ### Changed
 
@@ -18,9 +23,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - Bug confirmation labels each bug's novelty `NEW`, `PARTIALLY KNOWN`, or `KNOWN`, and `summary.md` groups partially known bugs separately. A bug is partially known when part of it is already on record: one of the defects it needs, another path to the same wrong outcome, or a code comment that describes the same failure. Issues closed without a fix, and reports filed against another component that describe the same defect, now make a bug known; a code-review finding they already report is dropped before reproduction.
 
+- For a partially known bug, `confirmed-bugs.md` now says which part is already known and which part is new.
+
 ### Fixed
 
+- `confirmed-bugs.md` now holds only each agent's final answer. With every agent except Codex, it also showed the agent's work log, such as `running …` and `reading …` lines. The full log is still in the run's `.log` files.
+- Cursor's log no longer leaves out a message that arrives right after a background command finishes.
+- With Pi and OpenCode, when a model call fails partway and is retried, Specular no longer takes a verdict from the failed attempt.
 - Specular rates each finding once using its impact. Confirmed bugs and their final ratings now appear together in `confirmed-bugs.md`.
+- `specular batch` now counts a task as failed when it cannot be started, for example when its log file cannot be opened, and exits with 1. Before, the task stayed `running` and the batch exited with 0.
 
 ## [1.7.1] - 2026-12-19
 

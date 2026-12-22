@@ -41,6 +41,7 @@ if __package__:
     from .utils.claude_command import claude_command, runs_claude_code
     from .utils.claude_usage import invocation_usage, restored_totals, session_transcript
     from .utils.event_stream import stream_events
+    from .utils.final_answer import save_answer
     from .utils.policy import (
         POLICY_BLOCKED_RC,
         final_diagnostic_has_policy_block,
@@ -76,6 +77,7 @@ else:
         session_transcript,
     )
     from utils.event_stream import stream_events  # type: ignore[import-not-found, no-redef]
+    from utils.final_answer import save_answer  # type: ignore[import-not-found, no-redef]
     from utils.policy import (  # type: ignore[import-not-found, no-redef]
         POLICY_BLOCKED_RC,
         final_diagnostic_has_policy_block,
@@ -882,9 +884,10 @@ def main(argv: list[str]) -> int:
         if not streaming:
             try:
                 _extract_log(result, raw_text, log_file)
+                save_answer(Path(log_file), str(result.get("result") or "") if result is not None else "")
             except OSError as e:
                 postprocess_failed = True
-                print(f"claude-code adapter: readable log write failed: {e}", file=sys.stderr)
+                print(f"claude-code adapter: readable log or final answer write failed: {e}", file=sys.stderr)
         try:
             _extract_usage(
                 result,

@@ -8,7 +8,7 @@ version = "1.7.1"
 description = "Specular: a framework for finding deep bugs in system code using TLA+."
 readme = "docs/PyPI.md"
 requires-python = ">=3.10"
-dependencies = ["tomli>=2; python_version < '3.11'"]
+dependencies = ["tomli>=2; python_version < '3.11'", "manyan>=0.32.2"]
 license = "Apache-2.0 AND BSD-3-Clause AND CC-BY-4.0"
 license-files = ["LICENSE", "NOTICE*"]
 classifiers = [

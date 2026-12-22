@@ -41,6 +41,13 @@ running OpenCode background service cannot take the run outside the sandbox, and
 stops before launch if `OPENCODE_DB` is outside the data directory. OpenCode's
 configuration directories stay read-only, and OpenCode 1 exits if it cannot add a
 `.gitignore` to one, so for it the adapter first writes that file where it is missing.
+Pi: `<agent directory>-specular-sandbox-<hash>`, which the adapter gives Pi as its
+agent directory, and `specular-sandbox/shared` in the user's agent directory
+(`~/.pi/agent` or `PI_CODING_AGENT_DIR`). Pi locks its credentials before reading
+them, so it cannot run with its own agent directory read-only. The adapter links the
+configuration into the first, so Pi reads it but cannot change it, and hard-links
+`auth.json`, `models-store.json` and `mcp-auth.json` in `shared`, so a login or token
+refresh reaches the user's files and parallel sandboxed runs lock the same files.
 `--allow-pty` lets one run open pseudo-terminals on macOS (srt's `allowPty`);
 Antigravity CLI runs its shell commands in one. It also allows the other `/dev/ttys*` devices, so only an
 adapter that needs it passes it.
