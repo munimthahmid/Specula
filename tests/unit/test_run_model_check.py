@@ -422,6 +422,52 @@ sys.exit(12)
                 self.assertEqual("TLC replay: unconfirmed" in result.stdout, first == "C", result.stdout)
                 self.assertFalse(list(self.work.glob("SpecularReplay.*")))
 
+    def test_real_tlc_evaluates_constraints_in_order_on_the_final_step(self) -> None:
+        self.install_real_tlc()
+        self.install_trace_checker()
+        self.spec.write_text(
+            "---- MODULE MC ----\nEXTENDS Integers\nVARIABLE x\n"
+            "Init == x = 0\nNext == x' = 1\nBound == x = 0\n"
+            "Keep == x = 0\nKeepStep == x' = 0\n"
+            "Broken == 1 \\div (1 - x) > 0\nBrokenStep == 1 \\div (1 - x') > 0\n"
+            "BrokenInit == 1 \\div x > 0\n====\n"
+        )
+        for constraints, warning in (
+            ("CONSTRAINT Broken", "state constraint"),
+            ("ACTION_CONSTRAINT BrokenStep", "action constraint"),
+            ("CONSTRAINT Keep", ""),
+            ("ACTION_CONSTRAINT KeepStep", ""),
+            ("CONSTRAINT Keep ACTION_CONSTRAINT BrokenStep", ""),
+            ("CONSTRAINT BrokenInit", "state constraint"),
+        ):
+            with self.subTest(constraints=constraints):
+                self.config.write_text(f"INIT Init\nNEXT Next\nINVARIANT Bound\n{constraints}\n")
+                trace = '{"counterexample":{"state":[[1,{"x":0}],[2,{"x":1}]]}}'
+                env = self.env(SPECULAR_TLC_BACKEND="warpspec", CANDIDATE=trace)
+                result = self.run_wrapper(env, "search.log", timeout=30)
+                self.assertEqual(result.returncode, 12)
+                if warning:
+                    self.assertIn(f"TLC replay: unconfirmed ({warning}", result.stdout)
+                else:
+                    self.assertNotIn("TLC replay:", result.stdout)
+
+    def test_real_tlc_replays_printed_integer_intervals(self) -> None:
+        self.install_real_tlc()
+        self.install_trace_checker()
+        self.spec.write_text(
+            "---- MODULE MC ----\nEXTENDS Integers, FiniteSets\nVARIABLE x\n"
+            "Init == x = 1..5\nNext == x' = 1..2\nBound == Cardinality(x) > 2\n====\n"
+        )
+        self.config.write_text("INIT Init\nNEXT Next\nINVARIANT Bound\n")
+        for last, warning in (("1..2", False), ("0..1", True), ("1..2..3", True)):
+            with self.subTest(last=last):
+                printed = f"State 1: <Init>\nx = 1..5\n\nState 2: <Next>\nx = {last}\n"
+                trace = '{"counterexample":{"state":[[1,{"x":[1,2,3,4,5]}],[2,{"x":[1,2]}]]}}'
+                env = self.env(SPECULAR_TLC_BACKEND="warpspec", CANDIDATE=trace, PRINTED=printed)
+                result = self.run_wrapper(env, "search.log", timeout=30)
+                self.assertEqual(result.returncode, 12)
+                self.assertEqual("TLC replay: unconfirmed" in result.stdout, warning, result.stdout)
+
     def test_real_tlc_checks_the_given_path_and_invariant(self) -> None:
         self.install_real_tlc()
         self.install_trace_checker()

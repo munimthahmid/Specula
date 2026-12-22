@@ -54,11 +54,21 @@ public class Replay {
                 state.setPredecessor(previous);
                 if (!tool.isValid(tool.getNextStateSpec(), previous, state))
                     return "step " + i + " -> " + step + " does not satisfy Next";
-                if (!last && !tool.isInActions(previous, state))
-                    return "action constraint excludes step " + i + " -> " + step;
             }
-            // TLC checks invariants even on successors it won't enqueue.
-            if (!last && !tool.isInModel(state)) return "state constraint excludes state " + step;
+            // TLC evaluates constraints before invariants, even on the last state.
+            // A false state constraint also short-circuits the action constraint.
+            String constraint = "state constraint";
+            try {
+                if (!tool.isInModel(state)) {
+                    if (!last) return "state constraint excludes state " + step;
+                } else if (previous != null) {
+                    constraint = "action constraint";
+                    if (!tool.isInActions(previous, state) && !last)
+                        return "action constraint excludes step " + i + " -> " + step;
+                }
+            } catch (RuntimeException e) {
+                return constraint + " failed to evaluate at state " + step;
+            }
             boolean holds = tool.isValid(invariant, state);
             if (last && holds) return "state " + step + " satisfies " + name;
             if (!last && !holds) return name + " already fails at state " + step;

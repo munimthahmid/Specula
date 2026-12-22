@@ -24,7 +24,7 @@ def tla_value(value: str | int | bool, models: dict[str, str]) -> str:
     """Parse only printed TLA+ literals and bind model values through the temporary config."""
     if not isinstance(value, str):
         return str(value).upper()
-    tokens = re.findall(r'"(?:\\.|[^"\\])*"|<<|>>|\|->|:>|@@|-?\w+|\S', value)
+    tokens = re.findall(r'"(?:\\.|[^"\\])*"|<<|>>|\.\.|\|->|:>|@@|-?\w+|\S', value)
     tokens.reverse()
 
     def take(expected: str) -> None:
@@ -33,6 +33,12 @@ def tla_value(value: str | int | bool, models: dict[str, str]) -> str:
 
     def parse() -> str:
         op = tokens.pop()
+        if re.fullmatch(r"-?\d+", op) and tokens and tokens[-1] == "..":
+            take("..")
+            upper = tokens.pop()
+            if not re.fullmatch(r"-?\d+", upper):
+                raise ValueError("invalid integer interval")
+            return f"({op}..{upper})"
         if op not in ("(", "[", "<<", "{"):
             if re.fullmatch(r'"(?:\\.|[^"\\])*"|-?[0-9]+|TRUE|FALSE', op):
                 return op
