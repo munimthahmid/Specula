@@ -33,6 +33,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - With Pi and OpenCode, when a model call fails partway and is retried, Specular no longer takes a verdict from the failed attempt.
 - Specular rates each finding once using its impact. Confirmed bugs and their final ratings now appear together in `confirmed-bugs.md`.
 - `specular batch` now counts a task as failed when it cannot be started, for example when its log file cannot be opened, and exits with 1. Before, the task stayed `running` and the batch exited with 0.
+- A step now fails when its agent leaves a file the next step needs empty, such as `modeling-brief.md` or `spec/base.tla`. Before, the step passed and the next step started from an empty file.
 
 ## [1.7.1] - 2026-12-19
 

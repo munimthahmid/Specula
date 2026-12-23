@@ -575,6 +575,8 @@ Use `--check` to check a step's input paths without starting an agent. It does n
 specular validate --check --artifact=/path/to/source name
 ```
 
+When an agent finishes a step, the step fails if a file the next step needs is empty.
+
 ## CLI Reference
 
 ### `specular run`
