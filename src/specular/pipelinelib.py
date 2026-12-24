@@ -2839,6 +2839,10 @@ class Pipeline:
         validate_snapshot_destinations(self.run_dir, tuple(self._snapshot_sources))
         try:
             if self.dry_run:
+                if self._snapshot_paths:
+                    # A resumed run reads only its private copy, so the original may have changed or be gone.
+                    log("[DRY RUN] would reuse the full private source copy")
+                    return
                 for source in self._snapshot_sources.values():
                     check_source(self.run_dir.resolve(), source.resolve())
                 log("[DRY RUN] would create a full private source copy")
