@@ -108,6 +108,7 @@ from specular.snapshotlib import (
     SOURCE_MAP,
     SnapshotError,
     capture_changes,
+    check_source,
     clean_git_environment,
     load_sources,
     prepare_sources,
@@ -2836,10 +2837,16 @@ class Pipeline:
         if set(self._snapshot_sources) != set(names):
             raise SnapshotError("private source targets do not match this invocation")
         validate_snapshot_destinations(self.run_dir, tuple(self._snapshot_sources))
-        if self.dry_run:
-            log("[DRY RUN] would create a full private source copy")
-            return
-        snapshots = prepare_sources(self.run_dir, self._snapshot_sources)
+        try:
+            if self.dry_run:
+                for source in self._snapshot_sources.values():
+                    check_source(self.run_dir.resolve(), source.resolve())
+                log("[DRY RUN] would create a full private source copy")
+                return
+            snapshots = prepare_sources(self.run_dir, self._snapshot_sources)
+        except SnapshotError as exc:
+            log(f"ERROR: {exc}")
+            raise SystemExit(1) from None
         self._snapshot_paths = [snapshots[name].source for name in names]
         existing = [path for path in os.environ.get("SPECULAR_SANDBOX_EXTRA_WRITE", "").split(os.pathsep) if path]
         os.environ["SPECULAR_SANDBOX_EXTRA_WRITE"] = os.pathsep.join(

@@ -581,6 +581,21 @@ def _remove_snapshot_path(path: Path) -> None:
         shutil.rmtree(path)
 
 
+def check_source(run_root: Path, original: Path) -> tuple[bool, frozenset[Path]]:
+    """Reject a source that cannot be copied; return whether it is a Git checkout and the links to omit."""
+    if not original.is_dir():
+        raise SnapshotError(f"source is not a directory: {original}")
+    if run_root == original or run_root.is_relative_to(original) or original.is_relative_to(run_root):
+        raise SnapshotError(f"run directory and source must not overlap: {original}")
+    omit = _validate_source_tree(original, allow_local_skills=True)
+    is_git = (original / ".git").is_dir()
+    if is_git:
+        top = Path(_git(["-C", str(original), "rev-parse", "--show-toplevel"])).resolve()
+        if top != original:
+            raise SnapshotError(f"Git work tree does not match snapshot source: {original}")
+    return is_git, omit
+
+
 def prepare_sources(run_dir: Path, sources: Mapping[str, Path]) -> dict[str, SourceSnapshot]:
     """Copy each full source tree and record a raw-byte baseline."""
     run_root = run_dir.resolve()
@@ -607,16 +622,7 @@ def prepare_sources(run_dir: Path, sources: Mapping[str, Path]) -> dict[str, Sou
             original = raw_source.resolve()
             source, control, patch = target_paths[name]
             target = source.parent
-            if not original.is_dir():
-                raise SnapshotError(f"source is not a directory: {original}")
-            if run_root == original or run_root.is_relative_to(original) or original.is_relative_to(run_root):
-                raise SnapshotError(f"run directory and source must not overlap: {original}")
-            omit = _validate_source_tree(original, allow_local_skills=True)
-            is_git = (original / ".git").is_dir()
-            if is_git:
-                top = Path(_git(["-C", str(original), "rev-parse", "--show-toplevel"])).resolve()
-                if top != original:
-                    raise SnapshotError(f"Git work tree does not match snapshot source: {original}")
+            is_git, omit = check_source(run_root, original)
             target_existed = target.exists() or target.is_symlink()
             target.mkdir(parents=True, exist_ok=True)
             if not target_existed:

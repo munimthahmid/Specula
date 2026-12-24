@@ -1067,6 +1067,25 @@ echo '{"installed": []}'
         self.assertFalse((run / "footest" / "source").exists())
         self.assertEqual((source / "file.txt").read_text(), "unchanged\n")
 
+    def test_keep_original_rejects_submodules_in_a_dry_run_too(self) -> None:
+        for flags in (["--dry-run"], []):
+            with self.subTest(flags=flags):
+                root = self.specroot()
+                work = self.workdir()
+                source = work / "source"
+                source.mkdir()
+                (source / ".gitmodules").write_text('[submodule "lib"]\n\tpath = lib\n\turl = ../lib\n')
+
+                proc = self.run_cli(
+                    root,
+                    ["run", *flags, "--keep-original", f"--artifact={source}", "footest"],
+                    cwd=work,
+                )
+
+                self.assertEqual(proc.returncode, 1, proc.stdout)
+                self.assertIn(f"ERROR: --keep-original does not support submodules: {source}/.gitmodules", proc.stdout)
+                self.assertNotIn("Traceback", proc.stdout + proc.stderr)
+
     def test_keep_original_noop_pipeline_creates_private_source_and_empty_diff(self) -> None:
         root = self.specroot()
         work = self.workdir()
