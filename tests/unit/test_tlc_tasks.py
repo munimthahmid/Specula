@@ -438,6 +438,35 @@ def test_deadline_waits_for_a_watchdog_that_already_fired(runtime: wrappers.RunM
     assert result.returncode == 124, result.stdout + result.stderr
 
 
+@pytest.mark.parametrize("managed", [False, True])
+def test_deadline_kills_tlc_that_ignores_sigterm(runtime: wrappers.RunModelCheckTests, managed: bool) -> None:
+    wrapper = runtime.root / "scripts/tlc/run_model_check.sh"
+    wrapper.write_text(wrapper.read_text().replace("TIMEOUT_MINUTES * 60", "TIMEOUT_MINUTES * 1"))
+    java_pid = runtime.work / "java.pid"
+    with managed_wrapper(runtime) as (env, _stop, _worker):
+        (runtime.bin / "java").write_text(
+            '#!/bin/sh\nif [ "${1##*/}" = PrintAvailableProcessors.java ]; then echo 1; exit 0; fi\n'
+            f"echo $$ > '{java_pid}'\ntrap '' TERM\nexec sleep 60\n"
+        )
+        if not managed:
+            env = {key: value for key, value in env.items() if not key.startswith("SPECULAR_TLC_TOOL_")}
+        try:
+            result = subprocess.run(
+                [str(wrapper), *runtime.wrapper_args("stubborn.log"), "-t", "1"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                pass_fds=(int(env["SPECULAR_TLC_TOOL_LIFELINE_FD"]),) if managed else (),
+            )
+        finally:
+            with contextlib.suppress(OSError, ValueError):
+                os.kill(int(java_pid.read_text()), signal.SIGKILL)
+    assert result.returncode == 124, result.stdout + result.stderr
+    ledger = json.loads(next((runtime.root / "resources").glob("*/ledger.json")).read_text())
+    assert ledger["reservations"] == {}
+
+
 def use_fixture_worker(runtime: wrappers.RunModelCheckTests, monkeypatch: pytest.MonkeyPatch) -> None:
     # Use the fixture's wrapper even if real checker binaries are installed.
     for filename in ("__init__.py", "context_control.py", "layout.py", "tlc_tasks.py"):

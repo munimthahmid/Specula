@@ -42,6 +42,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - After `--legacy-confirm` replaces an earlier parallel confirmation, a repair round that starts afterwards now keeps the newer results. Before, it took each finding's older verdict instead, and could fail because a repair request no longer matched it.
 - Trace validation no longer leaves TLC state files in `/tmp/tlc_validation`. It now puts them in `TLC_STATE_DIR` or `TMPDIR` and deletes them when TLC ends. Before, `run_trace_validation` ignored both variables, and `run_trace_validation_parallel` ignored `TLC_STATE_DIR`.
 - Stopping a TLC run started with `run_model_check.sh` or `start_background.sh` now kills TLC 5 seconds later if it ignores the stop signal, for example because Java hangs. Before, the wrapper waited on it forever and TLC kept its memory reservation.
+- When TLC does not stop at its time limit, for example because Java hangs, Specular now kills it 5 seconds later. Before, it kept running and held its memory reservation.
 
 ## [1.7.1] - 2026-12-19
 

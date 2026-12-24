@@ -1105,13 +1105,18 @@ def _bind_managed_process(pid: int, identity_file: Path) -> Iterator[_ManagedPro
             os.close(pidfd)
 
 
-def _terminate_managed_process(process: _ManagedProcess, grace_seconds: float = 5) -> None:
-    process.send(signal.SIGTERM)
+def _kill_after_grace(process: _ManagedProcess, grace_seconds: float) -> None:
     deadline = time.monotonic() + grace_seconds
     while process.running() and time.monotonic() < deadline:
         time.sleep(OWNER_POLL_SECONDS)
     if process.running():
         process.send(signal.SIGKILL)
+
+
+def _terminate_managed_process(process: _ManagedProcess, grace_seconds: float = 5) -> None:
+    process.send(signal.SIGTERM)
+    _kill_after_grace(process, grace_seconds)
+    if process.running():
         deadline = time.monotonic() + 5
         while process.running() and time.monotonic() < deadline:
             time.sleep(OWNER_POLL_SECONDS)
@@ -1119,7 +1124,7 @@ def _terminate_managed_process(process: _ManagedProcess, grace_seconds: float = 
         raise ResourceError("managed TLC owner did not exit after termination")
 
 
-def enforce_timeout(owner_pid: int, seconds: int, status_file: Path) -> bool:
+def enforce_timeout(owner_pid: int, seconds: int, status_file: Path, kill_grace_seconds: float = 5) -> bool:
     """Terminate the original owner at its deadline; return whether signalled."""
     if seconds < 1:
         raise ResourceError("TLC timeout must be a positive number of seconds")
@@ -1149,6 +1154,7 @@ def enforce_timeout(owner_pid: int, seconds: int, status_file: Path) -> bool:
                 with contextlib.suppress(OSError):
                     status_file.write_text("owner-exited\n")
                 return False
+            _kill_after_grace(_ManagedProcess(owner_pid, identity, pidfd), kill_grace_seconds)
             return True
 
         # Without pidfd, fail safe unless the process identity is known and
@@ -1172,6 +1178,7 @@ def enforce_timeout(owner_pid: int, seconds: int, status_file: Path) -> bool:
             with contextlib.suppress(OSError):
                 status_file.write_text("owner-exited\n")
             return False
+        _kill_after_grace(_ManagedProcess(owner_pid, identity, None), kill_grace_seconds)
         return True
     finally:
         if pidfd is not None:
