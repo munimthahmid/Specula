@@ -1068,6 +1068,37 @@ class TestConcurrency(ResourceCase):
         self.assertEqual(owner.wait(timeout=3), -signal.SIGTERM)
         self.assertEqual(status.read_text(), "timed-out\n")
 
+    def test_timeout_watchdog_kills_an_owner_that_ignores_sigterm(self) -> None:
+        for pidfd in (True, False):
+            with self.subTest(pidfd=pidfd):
+                owner = subprocess.Popen(["sh", "-c", "trap '' TERM; exec sleep 60"])
+                self.addCleanup(owner.wait)
+                self.addCleanup(owner.kill)
+                status = self.root / f"watchdog-status-stubborn-{pidfd}"
+                with contextlib.ExitStack() as stack:
+                    if not pidfd:
+                        stack.enter_context(mock.patch.object(os, "pidfd_open", side_effect=OSError, create=True))
+                    timed_out = tr.enforce_timeout(owner.pid, 1, status, kill_grace_seconds=0.5)
+
+                self.assertTrue(timed_out)
+                self.assertEqual(owner.wait(timeout=3), -signal.SIGKILL)
+                self.assertEqual(status.read_text(), "timed-out\n")
+
+    def test_timeout_watchdog_does_not_kill_a_pid_reused_during_the_grace_period(self) -> None:
+        status = self.root / "watchdog-status-reused"
+        identities = iter(["original", "original", "original"])
+        with (
+            mock.patch.object(tr, "_process_identity", side_effect=lambda _pid: next(identities, "replacement")),
+            mock.patch.object(time, "sleep"),
+            mock.patch.object(os, "kill") as kill,
+            mock.patch.object(os, "pidfd_open", side_effect=OSError, create=True),
+        ):
+            timed_out = tr.enforce_timeout(os.getpid(), 1, status, kill_grace_seconds=0.5)
+
+        self.assertTrue(timed_out)
+        self.assertIn(mock.call(os.getpid(), signal.SIGTERM), kill.call_args_list)
+        self.assertNotIn(mock.call(os.getpid(), signal.SIGKILL), kill.call_args_list)
+
 
 if __name__ == "__main__":
     unittest.main()
