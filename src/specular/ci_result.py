@@ -14,7 +14,18 @@ if __package__ in (None, ""):
 from specular import ci_init, ci_verdict, summary_view
 from specular import persistent_findings as issues
 from specular.ci_store import CIError, read_json, write_json
-from specular.finding_reports import CLASSIFICATION, CONFIRMATION, SEVERITIES
+from specular.finding_reports import (
+    CLASSIFICATION,
+    CONFIRMATION,
+    LIKELIHOOD_COLUMNS,
+    LIKELIHOODS,
+    SEVERITIES,
+    SEVERITY_COLUMNS,
+    confirmation_entries,
+    has_conditions,
+    record_path,
+)
+from specular.output_index import BYOM_REPORT_FILENAME
 from specular.resource_summary import _read_safe_file
 
 FILENAME = "spec/final-result.json"
@@ -34,7 +45,8 @@ def enabled(inputs: dict[str, Any]) -> bool:
 def _text(value: Any, field: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise CIError(f"final result requires nonempty {field}")
-    return " ".join(value.split())
+    # Keep literal spaces inside examples while fitting each field on one Markdown line.
+    return " ".join(line.strip() for line in value.splitlines() if line.strip())
 
 
 def _evidence(work: Path, value: Any) -> list[str]:
@@ -93,6 +105,74 @@ def _proposal(work: Path, source: Path, run_id: str, finding: dict[str, Any]) ->
     return proposal
 
 
+def _inherit_ratings(previous: Path, reused: list[tuple[dict[str, Any], str]]) -> None:
+    """Copy ratings only from the confirmation that produced or reused this record."""
+    # Legacy updates could retain stale classifications. A BYOM initialization may
+    # import an old CI report, but its own modification report never crosses updates.
+    if (
+        ci_init._regular_file(previous, "ci-report.md")
+        and not ci_init._regular_file(previous, FILENAME)
+        and not ci_init._regular_file(previous, BYOM_REPORT_FILENAME)
+    ):
+        return
+    try:
+        report = _read_safe_file(previous, record_path(previous, CONFIRMATION))
+        table = _read_safe_file(previous, record_path(previous, CLASSIFICATION))
+    except (OSError, UnicodeError):
+        return  # A missing classification does not invalidate the confirmation.
+    entries = confirmation_entries(report) or {}
+    ratings = summary_view.ratings_by_id(report, table, expected=entries)
+    # prior_findings has already validated the verdict and its evidence. Older reports lack one.
+    verdict = (
+        read_json(previous / ci_verdict.FILENAME) if ci_init._regular_file(previous, ci_verdict.FILENAME) else None
+    )
+    published = {row["id"]: row for row in verdict["findings"]} if verdict else {}
+    for finding, origin_run in reused:
+        fid = finding["id"]
+        rating = ratings.get(fid)
+        if rating is None or entries[fid].status != finding["status"]:
+            continue
+        if verdict:
+            # A failed registration can leave a different issue under the same local ID.
+            row = published.get(fid)
+            if not row or row["status"] != finding["status"]:
+                continue
+            if origin_run != verdict["run_id"]:
+                receipt = row.get("reuse")
+                if (
+                    not isinstance(receipt, dict)
+                    or receipt.get("run_id") != verdict["run_id"]
+                    or receipt.get("record_sha256") != issues.record_digest(previous, fid)
+                ):
+                    continue
+        if finding.get("severity") is None:
+            finding["severity"] = rating.severity
+        if (
+            finding["status"] == "REPRODUCED"
+            and rating.likelihood
+            and rating.conditions
+            and has_conditions(rating.conditions)
+        ):
+            finding.update(likelihood=rating.likelihood, conditions=rating.conditions)
+
+
+def _validate_likelihood(finding: dict[str, Any]) -> None:
+    likelihood = finding.get("likelihood")
+    if likelihood is None and finding.get("conditions") is None:
+        return
+    fid = finding["id"]
+    if "reuse" in finding:
+        raise CIError(f"{fid}: reuse inherits likelihood and conditions; omit both fields")
+    if finding.get("status") != "REPRODUCED":
+        raise CIError(f"{fid}: only reproduced bugs can have likelihood and conditions")
+    if likelihood not in LIKELIHOODS:
+        raise CIError(f"{fid}: likelihood must be High, Medium or Low")
+    conditions = _text(finding.get("conditions"), f"{fid}: likelihood conditions")
+    if not has_conditions(conditions):
+        raise CIError(f"{fid}: describe the conditions needed to trigger the bug")
+    finding["conditions"] = conditions
+
+
 def _read(work: Path, source: Path, run_id: str, previous: Path | None) -> dict[str, Any]:
     if not ci_init._regular_file(work, FILENAME):
         raise CIError(f"missing current {FILENAME}")
@@ -108,6 +188,7 @@ def _read(work: Path, source: Path, run_id: str, previous: Path | None) -> dict[
     if not isinstance(findings, list):
         raise CIError("final result requires a findings list (empty when there are no findings)")
     seen: set[str] = set()
+    reused = []
     for finding in findings:
         if not isinstance(finding, dict):
             raise CIError("each finding must be an object")
@@ -120,6 +201,7 @@ def _read(work: Path, source: Path, run_id: str, previous: Path | None) -> dict[
         ):
             raise CIError("finding IDs must be unique and nonempty")
         seen.add(fid)
+        _validate_likelihood(finding)
         if "reuse" in finding:
             reason = _text(finding["reuse"], f"{fid} reuse reason")
             prior = issues.load(work, fid)
@@ -130,9 +212,13 @@ def _read(work: Path, source: Path, run_id: str, previous: Path | None) -> dict[
             # A reuse decision inherits the original conclusion; it is not a fresh confirmation.
             if "status" in finding and finding["status"] != prior["status"]:
                 raise CIError(f"{fid}: reuse cannot change the historical status")
-            for key in ("title", "status", "source", "cause", "trigger", "consequence"):
+            for key in ("status", "source", "cause", "trigger"):
                 finding[key] = prior[key]
+            for key in ("title", "consequence"):
+                finding[key] = _text(prior[key], f"{fid} {key}")
             finding["reuse"] = reason
+            if previous is not None and prior["origin_run"] != run_id:
+                reused.append((finding, prior["origin_run"]))
         else:
             status = finding.get("status")
             if not isinstance(status, str) or status not in ci_verdict.TERMINAL_STATUSES:
@@ -153,6 +239,8 @@ def _read(work: Path, source: Path, run_id: str, previous: Path | None) -> dict[
     required = set(issues.index(work))
     if previous is not None:
         required.update(fid for fid, status in ci_verdict.prior_findings(previous).items() if status in issues.LIVE)
+        if reused:
+            _inherit_ratings(previous, reused)
     missing = required - seen
     if missing:
         raise CIError(f"prior findings need current confirmation: {', '.join(sorted(missing))}")
@@ -185,14 +273,16 @@ def _reports(document: dict[str, Any], work: Path) -> dict[str, str]:
     confirmed.append("")
     severity = ["# Severity Classification", "", "## Summary", "", f"- Total entries: {len(findings)}"]
     severity.extend(f"- {level}: {sum(f.get('severity') == level for f in findings)}" for level in SEVERITIES)
+    show_likelihood = any(f.get("likelihood") for f in findings)
+    columns = SEVERITY_COLUMNS + (LIKELIHOOD_COLUMNS if show_likelihood else [])
     severity.extend(
         [
             f"- Unassessed unresolved findings: {sum(not f.get('severity') for f in live)}",
             "",
             "## Per-entry classification",
             "",
-            "| Entry | Finding | Status | Severity | Reasoning |",
-            "|---|---|---|---|---|",
+            "| " + " | ".join(columns) + " |",
+            "|" + "---|" * len(columns),
         ]
     )
     fragment = ["See the incremental CI report for the scope of this update.", "", "## Findings", ""]
@@ -217,9 +307,11 @@ def _reports(document: dict[str, Any], work: Path) -> dict[str, str]:
         if finding.get("not_reusable"):
             confirmed.append("- **Persistence**: Not automatically reusable; reuse metadata is incomplete or invalid.")
         confirmed.append("")
-        impact = finding["consequence"].replace("|", "\\|")
         rating = finding.get("severity") or ("Unassessed" if status in issues.LIVE else "—")
-        severity.append(f"| {number} | {fid} | {status} | {rating} | {impact} |")
+        cells = [str(number), fid, status, rating, finding["consequence"]]
+        if show_likelihood:
+            cells.extend([finding.get("likelihood") or "—", finding.get("conditions") or "—"])
+        severity.append("| " + " | ".join(cell.replace("|", r"\|") for cell in cells) + " |")
         if status in issues.LIVE:
             fragment.append(f"- **{fid} — {finding['title']}** — Status: `{status}`. Impact: {finding['consequence']}.")
     fragment.extend(
@@ -243,7 +335,7 @@ def _reports(document: dict[str, Any], work: Path) -> dict[str, str]:
         "",
         f"CI verdict: **{ci_verdict.conclusion(findings)}**.",
         "",
-        "[Confirmed bugs, severity and evidence](confirmed-bugs.md)",
+        "[Confirmed bugs, ratings and evidence](confirmed-bugs.md)",
         "",
         *summary_view.ci_finding_details(record, view),
         "## Validation limits",

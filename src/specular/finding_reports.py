@@ -129,10 +129,10 @@ def entry_links(confirmed: str) -> dict[str, str]:
 _PLACEHOLDERS = frozenset({"na", "none", "nil", "null", "tbd", "todo", "unknown", "unspecified", "notapplicable"})
 
 
-def _is_placeholder(text: str) -> bool:
-    """Whether a cell has no words, or only a common stand-in such as ``N/A``."""
+def has_conditions(text: str) -> bool:
+    """Require words beyond a common stand-in such as ``N/A``."""
     words = "".join(ch for ch in text if ch.isalnum()).lower()
-    return not words or words in _PLACEHOLDERS
+    return bool(words) and words not in _PLACEHOLDERS
 
 
 def severity_report_issue(report: str, confirmed: str, *, require_likelihood: bool = False) -> str | None:
@@ -189,7 +189,7 @@ def severity_report_issue(report: str, confirmed: str, *, require_likelihood: bo
                     return f"{fid}: expected Likelihood — for {entry.status}"
             elif likelihood not in LIKELIHOODS:
                 return f"{fid}: expected Likelihood High, Medium or Low"
-            elif _is_placeholder(conditions):
+            elif not has_conditions(conditions):
                 return f"{fid}: missing Conditions"
     if missing := expected.keys() - seen:
         return f"missing classification for {', '.join(sorted(missing))}"
