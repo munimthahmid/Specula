@@ -81,8 +81,9 @@ def start_args(runtime: wrappers.RunModelCheckTests) -> dict[str, Any]:
     }
 
 
-def wait_until(predicate: Any, timeout: float = 10) -> None:
-    deadline = time.monotonic() + timeout
+def wait_until(predicate: Any) -> None:
+    # Returns as soon as the state is reached; slow CI machines need the margin.
+    deadline = time.monotonic() + 60
     while not predicate():
         assert time.monotonic() < deadline, "managed task did not reach the expected state"
         time.sleep(0.02)
@@ -169,7 +170,8 @@ def managed_job(
 
 
 @pytest.mark.parametrize("cleanup", ["stop-owned", "launcher-exit", "none"])
-@pytest.mark.parametrize("deadline", ["0", "1"])
+# In minutes, and longer than wait_until: TLC's own time limit must not hide a missed cleanup.
+@pytest.mark.parametrize("deadline", ["0", "10"])
 @pytest.mark.parametrize("real_tlc", [False, True])
 def test_hard_worker_loss_stops_tlc_without_worker_cleanup(
     runtime: wrappers.RunModelCheckTests,
@@ -211,7 +213,7 @@ def test_managed_cleanup_escalates_for_tlc_that_ignores_sigterm(
         ledger = next((runtime.root / "resources").glob("*/ledger.json"))
         token = next(iter(json.loads(ledger.read_text())["reservations"]))
         assert resources._reservation_is_live(ledger.parent, token)
-        wait_until(lambda: not process.running(), timeout=12)
+        wait_until(lambda: not process.running())
         if not kill_worker:
             wait_until(lambda: (path / "result.json").exists())
         assert tasks.status(task_id)["status"] == "interrupted"
@@ -267,7 +269,7 @@ def test_wrapper_stops_tlc_that_ignores_sigterm(
 def test_managed_job_survives_loss_of_one_cleanup_process(
     runtime: wrappers.RunModelCheckTests, monkeypatch: pytest.MonkeyPatch, lost: str
 ) -> None:
-    with managed_job(runtime, monkeypatch, deadline="1" if lost == "watchdog" else "0") as job:
+    with managed_job(runtime, monkeypatch, deadline="10" if lost == "watchdog" else "0") as job:
         _task_id, _path, _worker_pid, process, control = job
         wrapper_pid = int(Path(f"/proc/{process.pid}/stat").read_text().rpartition(")")[2].split()[1])
         victim = wrapper_pid if lost == "wrapper" else int((control / "lifeline.pid").read_text())

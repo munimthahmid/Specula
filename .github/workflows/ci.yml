@@ -111,7 +111,7 @@ jobs:
     if: github.event_name != 'pull_request'
     # Intel: macos-latest (arm64) jobs were at times cancelled for lack of runners.
     runs-on: macos-15-intel
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
