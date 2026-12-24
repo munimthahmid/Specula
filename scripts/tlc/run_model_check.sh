@@ -354,6 +354,13 @@ stop_managed_owner() {
     "${SPECULAR_PYTHON:-python3}" "$RESOURCE_GUARD" stop-managed --pid "$TLC_PID" --identity-file "$OWNER_IDENTITY"
 }
 
+stop_owner() {
+    if [ -s "$OWNER_IDENTITY" ] && stop_managed_owner 2>/dev/null; then
+        return
+    fi
+    [ -n "$MANAGED_WORKER_LOCK" ] || kill "$TLC_PID" 2>/dev/null || true
+}
+
 cleanup() {
     local rc=$?
     trap - EXIT CHLD
@@ -363,13 +370,7 @@ cleanup() {
         wait "$WATCHDOG_PID" 2>/dev/null || true
     fi
     if [ -n "$TLC_PID" ] && kill -0 "$TLC_PID" 2>/dev/null; then
-        if [ -n "$MANAGED_WORKER_LOCK" ]; then
-            if [ -s "$OWNER_IDENTITY" ]; then
-                stop_managed_owner 2>/dev/null || true
-            fi
-        else
-            kill "$TLC_PID" 2>/dev/null || true
-        fi
+        stop_owner
         wait "$TLC_PID" 2>/dev/null || true
     fi
     if [ -n "$LIFELINE_PID" ]; then
@@ -653,7 +654,7 @@ elif [ -n "$WATCHDOG_PID" ]; then
             else
                 WATCHDOG_FAILED=true
                 echo "Error: TLC timeout watchdog exited while TLC was running (exit $WATCHDOG_RC); stopping TLC." >&2
-                kill "$TLC_PID" 2>/dev/null || true
+                stop_owner
             fi
             break
         fi

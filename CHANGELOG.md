@@ -42,6 +42,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - When one finding ID extends another with an underscore, such as `MC-1` and `MC-1_2`, each finding now keeps only its own reproduction tests. Before, confirming `MC-1` again could delete the test that proves `MC-1_2`, and a change to `MC-1_2`'s test could throw away `MC-1`'s result.
 - After `--legacy-confirm` replaces an earlier parallel confirmation, a repair round that starts afterwards now keeps the newer results. Before, it took each finding's older verdict instead, and could fail because a repair request no longer matched it.
 - Trace validation no longer leaves TLC state files in `/tmp/tlc_validation`. It now puts them in `TLC_STATE_DIR` or `TMPDIR` and deletes them when TLC ends. Before, `run_trace_validation` ignored both variables, and `run_trace_validation_parallel` ignored `TLC_STATE_DIR`.
+- Stopping a TLC run started with `run_model_check.sh` or `start_background.sh` now kills TLC 5 seconds later if it ignores the stop signal, for example because Java hangs. Before, the wrapper waited on it forever and TLC kept its memory reservation.
 
 ## [1.7.1] - 2026-12-19
 

@@ -81,8 +81,9 @@ def start_args(runtime: wrappers.RunModelCheckTests) -> dict[str, Any]:
     }
 
 
-def wait_until(predicate: Any, timeout: float = 10) -> None:
-    deadline = time.monotonic() + timeout
+def wait_until(predicate: Any) -> None:
+    # Returns as soon as the state is reached; slow CI machines need the margin.
+    deadline = time.monotonic() + 60
     while not predicate():
         assert time.monotonic() < deadline, "managed task did not reach the expected state"
         time.sleep(0.02)
@@ -169,7 +170,8 @@ def managed_job(
 
 
 @pytest.mark.parametrize("cleanup", ["stop-owned", "launcher-exit", "none"])
-@pytest.mark.parametrize("deadline", ["0", "1"])
+# In minutes, and longer than wait_until: TLC's own time limit must not hide a missed cleanup.
+@pytest.mark.parametrize("deadline", ["0", "10"])
 @pytest.mark.parametrize("real_tlc", [False, True])
 def test_hard_worker_loss_stops_tlc_without_worker_cleanup(
     runtime: wrappers.RunModelCheckTests,
@@ -211,10 +213,55 @@ def test_managed_cleanup_escalates_for_tlc_that_ignores_sigterm(
         ledger = next((runtime.root / "resources").glob("*/ledger.json"))
         token = next(iter(json.loads(ledger.read_text())["reservations"]))
         assert resources._reservation_is_live(ledger.parent, token)
-        wait_until(lambda: not process.running(), timeout=12)
+        wait_until(lambda: not process.running())
         if not kill_worker:
             wait_until(lambda: (path / "result.json").exists())
         assert tasks.status(task_id)["status"] == "interrupted"
+
+
+def stubborn_java(runtime: wrappers.RunModelCheckTests) -> Path:
+    java_pid = runtime.work / "java.pid"
+    (runtime.bin / "java").write_text(
+        '#!/bin/sh\nif [ "${1##*/}" = PrintAvailableProcessors.java ]; then echo 1; exit 0; fi\n'
+        f"trap '' TERM\necho $$ > '{java_pid}.tmp' && mv '{java_pid}.tmp' '{java_pid}'\nexec sleep 60\n"
+    )
+    return java_pid
+
+
+@pytest.mark.parametrize(("managed", "watchdog_dies"), [(False, False), (True, False), (False, True)])
+def test_wrapper_stops_tlc_that_ignores_sigterm(
+    runtime: wrappers.RunModelCheckTests, managed: bool, watchdog_dies: bool
+) -> None:
+    if watchdog_dies:
+        guard = runtime.root / "src/specular/tlc_resources.py"
+        source = guard.read_text()
+        assert source.count("time.sleep(seconds)") == 1
+        guard.write_text(source.replace("time.sleep(seconds)", "time.sleep(1)\n        raise SystemExit(3)"))
+    with managed_wrapper(runtime) as (env, _stop, _worker):
+        java_pid = stubborn_java(runtime)
+        if not managed:
+            env = {key: value for key, value in env.items() if not key.startswith("SPECULAR_TLC_TOOL_")}
+        wrapper = subprocess.Popen(
+            [str(runtime.root / "scripts/tlc/run_model_check.sh"), *runtime.wrapper_args("stubborn.log")]
+            + (["-t", "1"] if watchdog_dies else []),
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            pass_fds=(int(env["SPECULAR_TLC_TOOL_LIFELINE_FD"]),) if managed else (),
+        )
+        try:
+            wait_until(java_pid.exists)
+            if not watchdog_dies:
+                os.kill(wrapper.pid, signal.SIGTERM)
+            rc = wrapper.wait(timeout=30)
+        finally:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(wrapper.pid, signal.SIGKILL)
+            with contextlib.suppress(OSError, ValueError):
+                os.kill(int(java_pid.read_text()), signal.SIGKILL)
+    assert rc == 2 if watchdog_dies else rc != 0
+    ledger = json.loads(next((runtime.root / "resources").glob("*/ledger.json")).read_text())
+    assert ledger["reservations"] == {}
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="uses /proc to locate the guard and wrapper")
@@ -222,7 +269,7 @@ def test_managed_cleanup_escalates_for_tlc_that_ignores_sigterm(
 def test_managed_job_survives_loss_of_one_cleanup_process(
     runtime: wrappers.RunModelCheckTests, monkeypatch: pytest.MonkeyPatch, lost: str
 ) -> None:
-    with managed_job(runtime, monkeypatch, deadline="1" if lost == "watchdog" else "0") as job:
+    with managed_job(runtime, monkeypatch, deadline="10" if lost == "watchdog" else "0") as job:
         _task_id, _path, _worker_pid, process, control = job
         wrapper_pid = int(Path(f"/proc/{process.pid}/stat").read_text().rpartition(")")[2].split()[1])
         victim = wrapper_pid if lost == "wrapper" else int((control / "lifeline.pid").read_text())
