@@ -417,7 +417,18 @@ With `--skip-classification`, Specular produces no new ratings. A change to the 
 
 ## TLC Resources
 
-TLC can use substantial memory and temporary disk space. The bundled `scripts/tlc/run_model_check.sh` stores states under `TMPDIR` (or `/tmp`); set `TLC_STATE_DIR` to a larger or faster file system when needed.
+TLC can use substantial memory and temporary disk space. During model checking and trace validation, it writes its state files, which can take many GB, to the system temporary directory (usually `/tmp`), and Specular deletes them when TLC ends. To use a larger or faster disk, set `TMPDIR` to an existing directory on it before you start Specular:
+
+```bash
+TMPDIR=/data/tmp specular run ...
+```
+
+| Variable | What it moves |
+|---|---|
+| `TMPDIR` | TLC state files and other temporary files |
+| `TLC_STATE_DIR` | Only TLC state files; it takes precedence over `TMPDIR` |
+
+If an agent runs TLC directly with `java`, neither variable applies, and the state files stay where the agent ran it.
 
 All TLC processes of a run share one memory budget: by default, 80% of the memory available when the first TLC starts. A TLC launch that would exceed the remaining budget is rejected before Java starts. To divide a machine among several runs, set the budget explicitly:
 

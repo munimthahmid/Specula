@@ -2,8 +2,6 @@
 
 import asyncio
 import os
-import shutil
-import tempfile
 from typing import Any
 
 from ..utils.errors import ExecutionError
@@ -57,8 +55,6 @@ class ParallelTraceValidationHandler(TraceValidationHandler):
             async with semaphore:
                 args = dict(arguments)
                 args["trace_file"] = trace_file
-                metadir = tempfile.mkdtemp(prefix="tlc_validation_")
-                args["metadir"] = metadir
 
                 try:
                     result = await TraceValidationHandler.execute(self, args)
@@ -69,8 +65,6 @@ class ParallelTraceValidationHandler(TraceValidationHandler):
                         "status": "error",
                         "suggestion": f"Validation error: {e}. Run run_trace_validation on this trace for details.",
                     }
-                finally:
-                    shutil.rmtree(metadir, ignore_errors=True)
 
                 condensed["trace_file"] = trace_file
                 return condensed

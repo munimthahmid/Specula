@@ -7,6 +7,7 @@ It provides concise feedback suitable for AI agents.
 import asyncio
 import os
 import re
+import tempfile
 from typing import Any
 
 from ..utils.errors import ExecutionError
@@ -62,12 +63,13 @@ class TraceValidationHandler(BaseHandler):
         # Get JAR paths
         tla_jar, community_jar = self._get_jar_paths(arguments)
 
-        # Build command
-        cmd = self._build_command(arguments, tla_jar, community_jar)
-
-        # Run TLC
-        logger.info(f"Running TLC: {' '.join(cmd)}")
-        output = await self._run_tlc(cmd, arguments)
+        # Run TLC with its own state directory, removed when it ends
+        with tempfile.TemporaryDirectory(
+            prefix="tlc_validation_", dir=os.environ.get("TLC_STATE_DIR") or None, ignore_cleanup_errors=True
+        ) as metadir:
+            cmd = self._build_command(arguments, tla_jar, community_jar, os.path.abspath(metadir))
+            logger.info(f"Running TLC: {' '.join(cmd)}")
+            output = await self._run_tlc(cmd, arguments)
 
         # Parse output
         include_last_state = arguments.get("include_last_state", False)
@@ -98,10 +100,9 @@ class TraceValidationHandler(BaseHandler):
 
         return tla_jar, community_jar
 
-    def _build_command(self, args: dict[str, Any], tla_jar: str, community_jar: str) -> list:
+    def _build_command(self, args: dict[str, Any], tla_jar: str, community_jar: str, metadir: str) -> list:
         """Build TLC command."""
         classpath = f"{tla_jar}:{community_jar}"
-        metadir = args.get("metadir", "/tmp/tlc_validation")
         return [
             "java",
             "-XX:+UseParallelGC",
