@@ -304,7 +304,8 @@ class Runtime:
                     if name == "inv_checking_tool"
                     else ["-r", str(directory / "requirements.txt")]
                 )
-                command([*pip, *args], directory)
+                # cryptography has no Intel Mac wheel since 49; an older wheel avoids a slow source build.
+                command([*pip, "--prefer-binary", *args], directory)
             self.verify(name)
             self.record(name, self.fingerprint(name), self.signature(name, deep=True))
             self.save()
