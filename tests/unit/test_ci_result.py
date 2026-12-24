@@ -66,8 +66,8 @@ def workspace(tmp_path: Path) -> tuple[Path, Path, Path]:
     return source, old, work
 
 
-def seed(source: Path, old: Path, work: Path, fid: str = "CR-3") -> None:
-    item = finding(fid)
+def seed(source: Path, old: Path, work: Path, fid: str = "CR-3", **fields: str | list[str]) -> None:
+    item = {**finding(fid), **fields}
     metadata = item.pop("persistence")
     issues.record_issue(old, source, "v1", {**item, **metadata, "sites": [], "actions": [], "invariants": []})
     issues.import_history(work, old)
@@ -141,6 +141,7 @@ def test_reuse_keeps_original_record_and_checks_changed_dependencies(workspace: 
     assert ci_result.generate(work, source, "v2", old) == "FAIL"
     assert issues.load(work, "CR-3") == original
     assert "historical conclusion reused" in (work / "confirmed-bugs.md").read_text()
+    assert "Likelihood" not in (work / "confirmed-bugs.md").read_text()
     (source / "raft.go").write_text("apply before advance\n")
     with pytest.raises(CIError, match="reanalysis required"):
         ci_result.generate(work, source, "v2", old)
@@ -213,6 +214,233 @@ def test_combined_report_shows_ratings_for_confirmed_bugs_only(workspace: tuple[
     assert "REPRODUCED" not in public and "unresolved" not in public
     for name in (".confirmed-bugs.md", ".summary-findings.md"):
         assert "High" not in (work / name).read_text()
+    assert "Likelihood" not in public
+
+
+def test_likelihood_is_reported_and_sorted_without_changing_the_verdict(workspace: tuple[Path, Path, Path]) -> None:
+    source, old, work = workspace
+    rare = dict(finding(), likelihood="Low", conditions="Needs A | B\nand two simultaneous failures.")
+    common = dict(finding("CR-4"), likelihood="High", conditions="A normal restart is enough.")
+    result(work, [rare, common, finding("CR-5"), finding("CR-6", "MASKED")])
+    assert ci_result.generate(work, source, "v2", old) == "FAIL"
+    summary = resource_summary.render_summary(resource_summary.TargetState("demo", run_complete=True), work_dir=work)
+    for page in (summary, (work / "ci-report.md").read_text()):
+        assert page.index("| High | High |") < page.index("| High | Low |") < page.index("| High | — |")
+        assert "[Bug 2](confirmed-bugs.md#bug-2-" in page
+    report = (work / "confirmed-bugs.md").read_text()
+    assert "**Likelihood** · Low · Needs A | B and two simultaneous failures." in report
+    assert "**Likelihood** · High · A normal restart is enough." in report
+    assert report.count("**Likelihood**") == 2
+    assert r"Low | Needs A \| B and two simultaneous failures." in (work / ".bug-severity.md").read_text()
+    for name in (".confirmed-bugs.md", ".summary-findings.md", "ci-verdict.json"):
+        assert "likelihood" not in (work / name).read_text().lower()
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"likelihood": "Critical", "conditions": "A normal restart."},
+        {"likelihood": "Medium"},
+        {"likelihood": "Medium", "conditions": "N/A"},
+        {"conditions": "A normal restart."},
+        {"status": "ENV_LIMITED", "likelihood": "High", "conditions": "A normal restart."},
+        {"status": "MASKED", "likelihood": "Low", "conditions": "Two failures."},
+        {"status": "FALSE POSITIVE", "likelihood": "Low", "conditions": "Two failures."},
+    ],
+)
+def test_invalid_likelihood_rejected_before_publication(
+    workspace: tuple[Path, Path, Path], fields: dict[str, str]
+) -> None:
+    source, old, work = workspace
+    result(work, [{**finding(), **fields}])
+    with pytest.raises(CIError, match="CR-3:.*(likelihood|conditions)"):
+        ci_result.generate(work, source, "v2", old)
+    assert not (work / "ci-report.md").exists()
+    assert not issues.index(work)
+
+
+def test_reuse_keeps_severity_without_inventing_likelihood(workspace: tuple[Path, Path, Path]) -> None:
+    source, old, work = workspace
+    result(old, [finding()], "v1")
+    ci_result.generate(old, source, "v1", None)
+    issues.import_history(work, old)
+    result(work, [{"id": "CR-3", "reuse": "The same retry path is still reachable."}])
+    assert ci_result.generate(work, source, "v2", old) == "FAIL"
+    page = (work / "confirmed-bugs.md").read_text()
+    assert "| High |" in page
+    assert "Likelihood" not in page
+
+
+def test_reuse_does_not_take_ratings_from_a_different_confirmation_with_the_same_id(
+    workspace: tuple[Path, Path, Path],
+) -> None:
+    source, old, work = workspace
+    seed(source, old, work)
+    # CI initialization keeps an imported record if a new worker's proposal
+    # is invalid. The new classification describes a different confirmation.
+    (old / "confirmation/CR-3").mkdir(parents=True)
+    write_json(old / "confirmation/CR-3" / issues.SET_ASIDE_PROPOSAL, {"id": "CR-3"})
+    (old / ".confirmed-bugs.md").write_text(
+        "| Entry | Finding | Status | Counts as final bug? |\n|---|---|---|---|\n"
+        "| 1 | CR-3 | REPRODUCED | yes |\n\n## Entry 1: Unrelated startup crash\n"
+    )
+    (old / ".bug-severity.md").write_text(
+        "| Entry | Finding | Status | Severity | Reasoning | Likelihood | Conditions |\n"
+        "|---|---|---|---|---|---|---|\n"
+        "| 1 | CR-3 | REPRODUCED | Critical | Crash. | High | Any restart. |\n"
+    )
+    ci_verdict.from_confirmation(old, "init")
+    ci_verdict.finalize(old, source, "init")
+    assert issues.load(old, "CR-3")["origin_run"] == "v1"
+    result(work, [{"id": "CR-3", "reuse": "The original admission issue still applies."}])
+    assert ci_result.generate(work, source, "v2", old) == "FAIL"
+    page = (work / "confirmed-bugs.md").read_text()
+    assert finding()["title"] in page
+    assert "Unassessed" in page and "Likelihood" not in page
+    assert "Any restart." not in page
+
+
+def test_ratings_and_literal_trigger_survive_multiple_updates(workspace: tuple[Path, Path, Path]) -> None:
+    source, old, work = workspace
+    trigger = "Pass `a  b` to the tokenizer."
+    result(old, [dict(finding(), trigger=trigger, likelihood="Medium", conditions=trigger)], "v1")
+    ci_result.generate(old, source, "v1", None)
+    newer = work.parent / "newer"
+    newer.mkdir()
+    for previous, current, run in ((old, work, "v2"), (work, newer, "v3")):
+        issues.import_history(current, previous)
+        issues.configure(current, source, run, previous)
+        result(current, [{"id": "CR-3", "reuse": "Same tokenizer.", "severity": None}], run)
+        assert ci_result.generate(current, source, run, previous) == "FAIL"
+    for directory in (old, work, newer):
+        page = (directory / "confirmed-bugs.md").read_text()
+        assert "| High | Medium |" in page
+        assert f"**Likelihood** · Medium · {trigger}" in page
+        assert f"**Trigger scenario**: {trigger}" in page
+
+
+def test_legacy_incremental_reassessment_does_not_inherit_stale_classification(
+    workspace: tuple[Path, Path, Path],
+) -> None:
+    source, old, work = workspace
+    seed(source, old, work)
+    # Legacy incremental runs refreshed the verdict and issue, but could leave
+    # the original initialization's confirmation and severity tables untouched.
+    (old / "ci-report.md").write_text("Reassessed the admission bug.")
+    write_json(
+        old / ci_verdict.FILENAME,
+        {
+            "version": 1,
+            "run_id": "v1",
+            "findings": [{"id": "CR-3", "status": "REPRODUCED", "evidence": "spec/confirmation.md"}],
+        },
+    )
+    (old / "confirmed-bugs.md").write_text("| Bug | Finding | Status |\n|---|---|---|\n| 1 | CR-3 | REPRODUCED |\n")
+    (old / "bug-severity.md").write_text(
+        "| Entry | Finding | Status | Severity | Reasoning |\n|---|---|---|---|---|\n"
+        "| 1 | CR-3 | REPRODUCED | Low | Previously only a delayed reply. |\n"
+    )
+    result(work, [{"id": "CR-3", "reuse": "Same admission issue."}])
+    assert ci_result.generate(work, source, "v2", old) == "FAIL"
+    assert "Unassessed" in (work / "confirmed-bugs.md").read_text()
+
+
+@pytest.mark.parametrize("mismatch", ["entry", "status", "receipt", "verdict"])
+def test_reuse_skips_unmatched_ratings_without_losing_the_verdict(
+    workspace: tuple[Path, Path, Path], mismatch: str
+) -> None:
+    source, old, work = workspace
+    result(old, [dict(finding(), likelihood="High", conditions="Any restart.")], "v1")
+    ci_result.generate(old, source, "v1", None)
+    issues.import_history(work, old)
+    if mismatch in {"entry", "status"}:
+        table = old / ".bug-severity.md"
+        replacement = "2 | CR-3 | REPRODUCED" if mismatch == "entry" else "1 | CR-3 | MASKED"
+        table.write_text(table.read_text().replace("1 | CR-3 | REPRODUCED", replacement))
+    else:
+        path = old / ci_verdict.FILENAME
+        verdict = json.loads(path.read_text())
+        if mismatch == "receipt":
+            verdict["run_id"] = "another"
+            verdict["findings"][0]["reuse"] = {"run_id": "another", "record_sha256": "stale"}
+        else:
+            verdict["findings"][0]["status"] = "MASKED"
+        write_json(path, verdict)
+    result(work, [{"id": "CR-3", "reuse": "Same admission issue."}])
+    assert ci_result.generate(work, source, "v2", old) == "FAIL"
+    page = (work / "confirmed-bugs.md").read_text()
+    assert "Unassessed" in page and "Likelihood" not in page
+
+
+@pytest.mark.parametrize("status", ["ENV_LIMITED", "MASKED"])
+def test_reuse_keeps_severity_of_unreproduced_findings(workspace: tuple[Path, Path, Path], status: str) -> None:
+    source, old, work = workspace
+    result(old, [dict(finding(status=status), severity="Critical")], "v1")
+    ci_result.generate(old, source, "v1", None)
+    issues.import_history(work, old)
+    result(work, [{"id": "CR-3", "reuse": "The same retry path is still reachable."}])
+    ci_result.generate(work, source, "v2", old)
+    ratings = (work / ".bug-severity.md").read_text()
+    assert f"| CR-3 | {status} | Critical |" in ratings
+    assert "Likelihood" not in ratings
+    summary = resource_summary.render_summary(resource_summary.TargetState("demo", run_complete=True), work_dir=work)
+    assert "| Critical |" in summary
+
+
+@pytest.mark.parametrize("byom", [False, True])
+def test_reuse_preserves_full_run_rating_with_multiline_impact(workspace: tuple[Path, Path, Path], byom: bool) -> None:
+    source, old, work = workspace
+    trigger = "Use this configuration:\n```yaml\nretries:\n  limit: 0\n```"
+    (old / ".confirmed-bugs.md").write_text(
+        "| Entry | Finding | Status | Counts as final bug? |\n|---|---|---|---|\n"
+        "| 1 | CR-3 | REPRODUCED | yes |\n\n## Entry 1: Lost change\n"
+    )
+    (old / ".bug-severity.md").write_text(
+        "## Per-entry classification\n\n"
+        "| Entry | Finding | Status | Severity | Reasoning | Likelihood | Conditions |\n"
+        "|---|---|---|---|---|---|---|\n"
+        "\n| 1 | [CR-3](confirmed-bugs.md#entry-1-lost-change) | REPRODUCED | High | Data loss. | Low | Two retries. |\n"
+    )
+    seed(
+        source,
+        old,
+        work,
+        trigger=trigger,
+        consequence="The first change is lost.\nA | B returns stale data.",
+        evidence=[".confirmed-bugs.md"],
+    )
+    if byom:
+        # A supplied legacy bundle can include an old report alongside a fresh initialization.
+        (old / "ci-report.md").write_text("Previous CI results.")
+        (old / "byom-modification-report.md").write_text("Adopted the supplied model.")
+        ci_verdict.from_confirmation(old, "v1")
+        ci_verdict.finalize(old, source, "v1")
+    result(work, [{"id": "CR-3", "reuse": "The same retry path is still reachable."}])
+    assert ci_result.generate(work, source, "v2", old) == "FAIL"
+    assert "| High | Low |" in (work / "ci-report.md").read_text()
+    assert "**Likelihood** · Low · Two retries." in (work / "confirmed-bugs.md").read_text()
+    assert trigger in (work / "confirmed-bugs.md").read_text()
+    assert issues.load(work, "CR-3") == issues.load(old, "CR-3")
+
+
+def test_reuse_carries_prior_likelihood_by_id_but_reconfirmation_does_not(workspace: tuple[Path, Path, Path]) -> None:
+    source, old, work = workspace
+    result(old, [finding("CR-1", "DROPPED"), dict(finding(), likelihood="Medium", conditions="Needs a retry.")], "v1")
+    assert ci_result.generate(old, source, "v1", None) == "FAIL"
+    issues.import_history(work, old)
+    reuse = {"id": "CR-3", "reuse": "The same retry path is still reachable."}
+    result(work, [reuse])
+    assert ci_result.generate(work, source, "v2", old) == "FAIL"
+    page = (work / "confirmed-bugs.md").read_text()
+    assert "Previously reproduced" in page
+    assert "| High | Medium |" in page
+    assert "**Likelihood** · Medium · Needs a retry." in page
+    result(work, [dict(reuse, likelihood="High", conditions="Different trigger.")])
+    with pytest.raises(CIError, match="reuse"):
+        ci_result.generate(work, source, "v2", old)
+    result(work, [finding()])
+    assert ci_result.generate(work, source, "v2", old) == "FAIL"
+    assert "Likelihood" not in (work / "confirmed-bugs.md").read_text()
 
 
 def test_no_findings_generates_empty_valid_reports(workspace: tuple[Path, Path, Path]) -> None:
@@ -394,7 +622,7 @@ def test_ci_export_preserves_navigation_without_copying_private_evidence(
     (work / "repro/test_bugCR-3_run.sh").write_text("test")
     (work / "spec/base.tla").write_text("model")
     (work / "bug-confirmation.log").write_text("log")
-    result(work, [item, finding("CR-3")])
+    result(work, [item, dict(finding("CR-3"), likelihood="Low", conditions="Needs two simultaneous failures.")])
     assert ci_result.generate(work, source, "v2", old) == "FAIL"
     (work / "summary.md").write_text(
         resource_summary.render_summary(resource_summary.TargetState("T", run_complete=True), work_dir=work)
@@ -410,10 +638,11 @@ def test_ci_export_preserves_navigation_without_copying_private_evidence(
     bundle = tmp_path / "reports/v2"
     for filename in ("index.md", "summary.md"):
         assert "[Finding 1](ci-report.md#finding-1)" in (bundle / filename).read_text()
-    for filename in ("summary.md", "confirmed-bugs.md"):
+    for filename in ("summary.md", "confirmed-bugs.md", "ci-report.md"):
         page = (bundle / filename).read_text()
         assert "Reproduced (on runner)" in page
         assert "[Bug 1](" in page
+        assert "| High | Low |" in page
     index = (bundle / "index.md").read_text()
     for label in ("run.sh", "base.tla", "Confirmation"):
         assert f"{label} (on runner)" in index

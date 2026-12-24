@@ -405,7 +405,9 @@ Open `runs/latest/index.md` to select a target. Its `.specular-output/` director
 
 Bug numbers match across reports for the same target and run. Select a method in **Reproduction** to open the corresponding test when available. The details retain the observed trial counts. “Reproduced” means the method was not recorded. “Newly identified” reflects the prior reports Specular could find. A bug fixed upstream can still affect the tested revision.
 
-Severity says how bad a bug is. Likelihood says how easily a user can hit it. `High` means normal use can hit it. `Medium` needs something more, such as an optional feature or a narrow race. `Low` needs an unusual combination, such as a rare setup, or several events that must also hit a narrow race. Likelihood is a judgment from the evidence, not a measured probability. Only reproduced bugs have one, and incremental CI reports show severity only.
+Severity says how bad a bug is. Likelihood says how easily a user can hit it. `High` means normal use can hit it. `Medium` needs something more, such as an optional feature or a narrow race. `Low` needs an unusual combination, such as a rare setup, or several events that must also hit a narrow race. Likelihood is a judgment from the evidence, not a measured probability. Only reproduced bugs have a likelihood rating.
+
+Incremental CI shows likelihood when available. If CI reuses a previous confirmation, it keeps the recorded likelihood and trigger conditions. An unrated bug stays unrated until it is reassessed. Likelihood does not change the CI verdict.
 
 With `--skip-classification`, Specular produces no new ratings. A change to the confirmation results invalidates previous ratings. See `pipeline-summary.md` in the run directory for stage status.
 

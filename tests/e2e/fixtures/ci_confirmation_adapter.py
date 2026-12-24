@@ -148,6 +148,17 @@ if phase == "incremental":
                     },
                 }
             )
+            if verdict["status"] == "REPRODUCED":
+                if fid == "CR-1":
+                    findings[-1].update(
+                        title="Lost write", severity="High", likelihood="Medium", conditions="Two writes must overlap."
+                    )
+                else:
+                    findings[-1].update(
+                        title="Stale cache", severity="Low", likelihood="High", conditions="A restart is enough."
+                    )
+        if any("reuse" in finding for finding in findings):
+            findings.reverse()  # Public bug numbers change; ratings follow the original IDs.
         if repair_enabled:
             assert "| MC-1 | FALSE POSITIVE |" in (work / "spec/confirmation-report.md").read_text()
             findings.append(

@@ -128,13 +128,13 @@ If work remains, continue it. If blocked or interrupted, save a brief handoff in
 
 Once ready, follow the output contract in the CI task. New runs use [the final-result format](references/final-result.md): write one `spec/final-result.json`, then run `specular ci-result --work=<output-directory>`. The command generates the reports, CI verdict, and persistent findings through the existing issue store. It does not advance the current model. Correct any reported errors before finishing; interrupted runs can be resumed manually.
 
-This final file replaces the separate confirmation report, severity table, summary fragment, CI report/verdict, and persistence proposals for incremental CI. Keep investigation notes, reproductions, and validation evidence in their existing files and reference them. Do not rewrite generated reports. Resource summaries and cost calculation remain tool-owned. Retained runs whose task requests the legacy reports keep that output contract, including the existing Persistent Findings record/reuse commands.
+This final file replaces the separate confirmation report, classification table, summary fragment, CI report/verdict, and persistence proposals for incremental CI. Keep investigation notes, reproductions, and validation evidence in their existing files and reference them. Do not rewrite generated reports. Resource summaries and cost calculation remain tool-owned. Retained runs whose task requests the legacy reports keep that output contract, including the existing Persistent Findings record/reuse commands.
 
 ### CI Verdict
 
 Include every finding investigated in this run and every prior unresolved bug or warning, with unique, stable IDs. Use an empty findings list only when both are empty. Reuse retains the original status and evidence limits; it is not a fresh reproduction.
 
-`REPRODUCED` and `ENV_LIMITED` fail CI, regardless of novelty, severity, or update attribution. `MASKED` produces a nonblocking warning. `FALSE POSITIVE` and `DROPPED` retain the main skill's meanings. Use `FIXED` for a prior defect whose repair is supported by current source analysis and a fresh reproduction/control attempt; explain why the previous trigger no longer harms. `FALSE POSITIVE`, `DROPPED`, and `FIXED` are nonblocking. Complete pending repairs and confirmation before final reporting.
+`REPRODUCED` and `ENV_LIMITED` fail CI, regardless of novelty, severity, likelihood, or update attribution. `MASKED` produces a nonblocking warning. `FALSE POSITIVE` and `DROPPED` retain the main skill's meanings. Use `FIXED` for a prior defect whose repair is supported by current source analysis and a fresh reproduction/control attempt; explain why the previous trigger no longer harms. `FALSE POSITIVE`, `DROPPED`, and `FIXED` are nonblocking. Complete pending repairs and confirmation before final reporting.
 
 Store new `NEEDS MORE INFO` and `DEFERRED` findings as nonblocking information in `ci-verdict.json`; they cannot clear an established unresolved defect. A remaining `PENDING REPAIR` means the workflow has not converged and fails CI.
 
