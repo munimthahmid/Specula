@@ -1,11 +1,16 @@
-"""The trace-validation tool's reading of TLC output."""
+"""The trace-validation tools' reading of TLC output, and where TLC keeps its state files."""
 
 from __future__ import annotations
 
+import asyncio
 import importlib
+import os
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
+
+import pytest
 
 TOOL_SRC = Path(__file__).resolve().parents[2] / "tools/trace_debugger/src"
 if str(TOOL_SRC) not in sys.path:
@@ -62,3 +67,73 @@ def test_the_parallel_tool_counts_a_trace_without_an_initial_state_as_failed() -
     handler = importlib.import_module("tla_mcp.handlers.trace_validation_parallel").ParallelTraceValidationHandler()
     condensed = handler._condense_result(parse(NO_INITIAL_STATE))
     assert condensed["status"] == "trace_mismatch" and "TraceInit" in condensed["suggestion"]
+
+
+# Logs the state directory it is given, if that exists, then passes the trace or hangs until the tool stops it.
+FAKE_JAVA = """\
+#!/bin/sh
+while [ "$1" != -metadir ]; do shift; done
+[ -d "$2" ] && echo "$2" >> "$STATE_DIR_LOG"
+[ "$JSON" = hang.ndjson ] && exec sleep 60
+echo "Model checking completed. No error has been found."
+"""
+
+
+def run_tool(module: str, handler: str, **arguments: Any) -> dict[str, Any]:
+    tool = getattr(importlib.import_module(f"tla_mcp.handlers.{module}"), handler)()
+    common = {"spec_file": "Trace.tla", "config_file": "Trace.cfg", "tla_jar": "a.jar", "community_jar": "b.jar"}
+    result: dict[str, Any] = asyncio.run(tool.execute({**common, **arguments}))
+    return result
+
+
+@pytest.fixture
+def state_dir_log(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Put the fake java on PATH and TMPDIR at tmp_path/tmp; return the log of the state directories."""
+    java = tmp_path / "bin/java"
+    java.parent.mkdir()
+    java.write_text(FAKE_JAVA)
+    java.chmod(0o755)
+    (tmp_path / "tmp").mkdir()
+    monkeypatch.setenv("PATH", f"{java.parent}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("STATE_DIR_LOG", str(tmp_path / "state-dirs"))
+    monkeypatch.setenv("TMPDIR", str(tmp_path / "tmp"))
+    monkeypatch.setattr(tempfile, "tempdir", None)  # Python caches TMPDIR on first use.
+    monkeypatch.delenv("TLC_STATE_DIR", raising=False)
+    return tmp_path / "state-dirs"
+
+
+def assert_removed(log: Path, parent: Path, count: int) -> None:
+    used = [Path(line) for line in log.read_text().splitlines()]
+    assert len(set(used)) == count and {path.parent for path in used} == {parent}
+    assert list(parent.iterdir()) == []
+
+
+@pytest.mark.parametrize("variable", ["TMPDIR", "TLC_STATE_DIR"])
+def test_each_trace_gets_its_own_state_directory_that_is_removed(
+    variable: str, state_dir_log: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    parent = tmp_path / "tmp"
+    if variable == "TLC_STATE_DIR":
+        parent = tmp_path / "states"
+        parent.mkdir()
+        # A relative path is relative to the server, not to the work_dir that TLC runs in.
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv(variable, "states")
+    one = run_tool("trace_validation", "TraceValidationHandler", trace_file="a.ndjson", work_dir=str(tmp_path / "bin"))
+    assert one["status"] == "success"
+    both = run_tool(
+        "trace_validation_parallel",
+        "ParallelTraceValidationHandler",
+        trace_files=["b.ndjson", "c.ndjson"],
+        work_dir=str(tmp_path / "bin"),
+    )
+    assert both["passed"] == 2
+    assert_removed(state_dir_log, parent, 3)
+
+
+def test_the_state_directory_is_removed_after_a_timeout(state_dir_log: Path, tmp_path: Path) -> None:
+    with pytest.raises(Exception, match="timed out"):
+        run_tool(
+            "trace_validation", "TraceValidationHandler", trace_file="hang.ndjson", work_dir=str(tmp_path), timeout=5
+        )
+    assert_removed(state_dir_log, tmp_path / "tmp", 1)

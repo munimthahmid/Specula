@@ -217,6 +217,51 @@ def test_managed_cleanup_escalates_for_tlc_that_ignores_sigterm(
         assert tasks.status(task_id)["status"] == "interrupted"
 
 
+def stubborn_java(runtime: wrappers.RunModelCheckTests) -> Path:
+    java_pid = runtime.work / "java.pid"
+    (runtime.bin / "java").write_text(
+        '#!/bin/sh\nif [ "${1##*/}" = PrintAvailableProcessors.java ]; then echo 1; exit 0; fi\n'
+        f"trap '' TERM\necho $$ > '{java_pid}.tmp' && mv '{java_pid}.tmp' '{java_pid}'\nexec sleep 60\n"
+    )
+    return java_pid
+
+
+@pytest.mark.parametrize(("managed", "watchdog_dies"), [(False, False), (True, False), (False, True)])
+def test_wrapper_stops_tlc_that_ignores_sigterm(
+    runtime: wrappers.RunModelCheckTests, managed: bool, watchdog_dies: bool
+) -> None:
+    if watchdog_dies:
+        guard = runtime.root / "src/specular/tlc_resources.py"
+        source = guard.read_text()
+        assert source.count("time.sleep(seconds)") == 1
+        guard.write_text(source.replace("time.sleep(seconds)", "time.sleep(1)\n        raise SystemExit(3)"))
+    with managed_wrapper(runtime) as (env, _stop, _worker):
+        java_pid = stubborn_java(runtime)
+        if not managed:
+            env = {key: value for key, value in env.items() if not key.startswith("SPECULAR_TLC_TOOL_")}
+        wrapper = subprocess.Popen(
+            [str(runtime.root / "scripts/tlc/run_model_check.sh"), *runtime.wrapper_args("stubborn.log")]
+            + (["-t", "1"] if watchdog_dies else []),
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            pass_fds=(int(env["SPECULAR_TLC_TOOL_LIFELINE_FD"]),) if managed else (),
+        )
+        try:
+            wait_until(java_pid.exists)
+            if not watchdog_dies:
+                os.kill(wrapper.pid, signal.SIGTERM)
+            rc = wrapper.wait(timeout=30)
+        finally:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(wrapper.pid, signal.SIGKILL)
+            with contextlib.suppress(OSError, ValueError):
+                os.kill(int(java_pid.read_text()), signal.SIGKILL)
+    assert rc == 2 if watchdog_dies else rc != 0
+    ledger = json.loads(next((runtime.root / "resources").glob("*/ledger.json")).read_text())
+    assert ledger["reservations"] == {}
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="uses /proc to locate the guard and wrapper")
 @pytest.mark.parametrize("lost", ["lifeline", "watchdog", "wrapper"])
 def test_managed_job_survives_loss_of_one_cleanup_process(
