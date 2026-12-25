@@ -3796,7 +3796,8 @@ Options:
   --dry-run           Print commands without executing
   --check             Only verify prerequisites exist
   --legacy-confirm    Single-agent confirmation (one agent, all findings) instead of parallel
-  --workflow=MODE     standard (default), or frontier: one agent settles several code-analysis findings (experimental)
+  --workflow=MODE     standard (default), or frontier (experimental, only for frontier LLMs): one agent settles
+                      several code-analysis findings
   --repair-round=N    Internal: confirm only Phase-3 violations from repair round N
   --repair-token=ID   Internal: durable identity of the committed Phase-3 repair result
   --reconfirm-all     Internal, with --repair-round: also confirm again the violations whose verdict the repair did not change

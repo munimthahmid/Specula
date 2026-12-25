@@ -53,6 +53,8 @@ We recommend using the following coding agents, which we actively test:
 * Claude Code with Claude Opus 5.5 or Fable 5.2
 * Codex with GPT-6-Astra or GPT-6.1-Sol
 
+If every phase runs on a frontier model such as Claude Opus 5.6 or GPT-6.3 Astra, add `--workflow=frontier` (experimental) to confirm bugs at a much lower cost. Keep the default workflow for weaker models. See [Frontier LLMs](docs/Usage.md#frontier-llms).
+
 We have also tested Cursor CLI and GitHub Copilot CLI. Other strong coding agents may work, but we do not test them regularly during our development. We recently tested Claude Code with the latest GLM, Kimi, and DeepSeek models (see [Usage Guide](./docs/Usage.md)).
 
 **For the latest OpenAI and Anthropic models**, apply for Trusted Access through [OpenAI](https://chatgpt.com/cyber) and [Anthropic](https://portal.anthropic.com/programs/cvp), respectively. Without the required access, providers may block bug-reproduction requests during confirmation. If you cannot obtain access, use [hybrid configuration](./docs/Usage.md#hybrid-agent-configuration) to select another agent or model for that phase.

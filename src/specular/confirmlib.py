@@ -4100,8 +4100,9 @@ def _settled_in_groups(cfg: ConfirmConfig, f: Finding) -> bool:
 
 
 def _settle_effort(cfg: ConfirmConfig) -> str | None:
-    """Medium was as accurate as higher levels with Claude Opus 5.6. Other agents keep their own default."""
-    return "medium" if cfg.effort is None and cfg.adapter.stem == "claude-code" else cfg.effort
+    """Medium, unless the user chose a level for the run or for the agent."""
+    chosen = _tuning_identity(cfg)["effort"]["source"] not in ("specular-default", "adapter-default")
+    return cfg.effort if chosen else "medium"
 
 
 def _settle_in_groups(cfg: ConfirmConfig, findings: list[Finding]) -> None:

@@ -209,8 +209,9 @@ Options:
                          confirmation and classification; 'continue' then runs Phases 2-3 unchanged and
                          confirms only model-checking findings that do not repeat a confirmed defect
   --legacy-confirm       Phase 4a: single-agent confirmation instead of the default parallel per-finding
-  --workflow=MODE        standard (default), or frontier (experimental): a simpler workflow for runs that use a
-                         frontier LLM in every phase. For now one agent settles up to five code-analysis findings together
+  --workflow=MODE        standard (default), or frontier (experimental): fewer, larger steps that cost less. Use
+                         frontier only if every phase runs on a frontier LLM such as Claude Opus 5.6 or GPT-6.3 Astra.
+                         For now one agent settles up to five code-analysis findings together, at medium effort
   --confirm-debate       Phase 4a: add the adversarial Challenger debate (parallel mode; default off)
   --max-repair-rounds=N  Global repair-loop round cap; unresolved requests are then filed under deferred/ (default: 10; 0 = unlimited)
   --reconfirm-all        Repair loop: confirm every current violation again after each repair, instead of

@@ -206,12 +206,27 @@ def test_a_claim_without_a_location_can_still_be_a_false_alarm(tmp_path: Path) -
 
 
 @pytest.mark.parametrize(
-    ("adapter", "chosen", "used"),
-    [("claude-code", None, "medium"), ("claude-code", "high", "high"), ("codex", None, None), ("codex", "low", "low")],
+    ("adapter", "chosen", "variable", "used"),
+    [
+        ("claude-code", None, None, "medium"),
+        ("claude-code", "high", None, "high"),
+        ("codex", None, None, "medium"),
+        ("codex", "low", None, "low"),
+        ("codex", "", None, ""),
+        ("codex", None, "high", None),  # the adapter reads its own variable
+    ],
 )
-def test_medium_is_only_the_default_where_it_was_measured(
-    cfg: C.ConfirmConfig, adapter: str, chosen: str | None, used: str | None
+def test_every_agent_uses_medium_unless_the_user_chose_a_level(
+    cfg: C.ConfirmConfig,
+    monkeypatch: pytest.MonkeyPatch,
+    adapter: str,
+    chosen: str | None,
+    variable: str | None,
+    used: str | None,
 ) -> None:
+    monkeypatch.delenv("CODEX_EFFORT", raising=False)
+    if variable:
+        monkeypatch.setenv("CODEX_EFFORT", variable)
     cfg.adapter, cfg.effort = Path(f"{adapter}.py"), chosen
     agent = Agent([answer("CR-D-1"), answer("CR-D-3")])
     assert confirm(cfg, agent) == 0 and agent.efforts == [used]
