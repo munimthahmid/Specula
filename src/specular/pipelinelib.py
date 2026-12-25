@@ -208,6 +208,8 @@ Options:
                          confirmation and classification; 'continue' then runs Phases 2-3 unchanged and
                          confirms only model-checking findings that do not repeat a confirmed defect
   --legacy-confirm       Phase 4a: single-agent confirmation instead of the default parallel per-finding
+  --frontier             Simpler pipeline for runs that use a frontier LLM in every phase (experimental). For now one
+                         agent settles up to five code-analysis findings together
   --confirm-debate       Phase 4a: add the adversarial Challenger debate (parallel mode; default off)
   --max-repair-rounds=N  Global repair-loop round cap; unresolved requests are then filed under deferred/ (default: 10; 0 = unlimited)
   --reconfirm-all        Repair loop: confirm every current violation again after each repair, instead of
@@ -491,6 +493,7 @@ class Pipeline:
         self.confirm_first: str | None = None  # --confirm-first=only|continue
         self._confirm_first_given = False
         self.confirm_legacy = False  # --legacy-confirm: single-agent Phase 4a instead of the default parallel
+        self.frontier = False  # --frontier: simpler steps for the strongest LLMs
         self.confirm_debate = False  # --confirm-debate: add the adversarial Challenger (parallel mode)
         self._confirm_legacy_given = False
         self._confirm_debate_given = False
@@ -624,6 +627,8 @@ class Pipeline:
             elif arg == "--legacy-confirm":
                 self.confirm_legacy = True
                 self._confirm_legacy_given = True
+            elif arg == "--frontier":
+                self.frontier = True
             elif arg == "--confirm-debate":
                 self.confirm_debate = True
                 self._confirm_debate_given = True
@@ -796,6 +801,12 @@ class Pipeline:
         if self.confirm_legacy and self.confirm_debate:
             print("ERROR: --legacy-confirm conflicts with --confirm-debate", file=sys.stderr)
             return 1
+        if self.confirm_legacy and self.frontier:
+            print("ERROR: --legacy-confirm conflicts with --frontier", file=sys.stderr)
+            return 1
+        if self.agent_config_path is not None and self.frontier:
+            print("ERROR: --agent-config conflicts with --frontier", file=sys.stderr)
+            return 1
         if self.agent_config_path is not None and (
             self._agent_given or self.model is not None or self.effort is not None
         ):
@@ -926,6 +937,7 @@ class Pipeline:
             (self.byom_path is not None, "--byom"),
             (self.ci_init, "--ci-init"),
             (self.confirm_first is not None, f"--confirm-first={self.confirm_first}"),
+            (self.frontier, "--frontier"),
             (self.findings_from is not None, "--findings-from"),
             (not self.skip_reviews, "--enable-reviews"),
             (not self.isolate, "--no-isolate"),
@@ -1360,6 +1372,7 @@ class Pipeline:
             "guidance": str(self.guidance_path) if self.guidance_path is not None else None,
             **({"ci_init": True} if self.ci_init else {}),
             **({"confirm_first": self.confirm_first} if self.confirm_first else {}),
+            **({"frontier": True} if self.frontier else {}),
             **({"reconfirm_all": True} if self.reconfirm_all else {}),
             **({"orchestration": self.orchestration} if self.orchestration == "single-session" else {}),
             # Prompt toggles change every prompt and confirmation-cache digest,
@@ -1465,6 +1478,12 @@ class Pipeline:
             raise resumelib.ResumeError("--confirm-first differs from this run; start a new run")
         self.confirm_first = stored_confirm_first
         self._apply_confirm_first()
+        stored_frontier = raw.get("frontier", False)
+        if not isinstance(stored_frontier, bool):
+            raise resumelib.ResumeError("invalid stored frontier")
+        if self.frontier and not stored_frontier and not allow_overrides:
+            raise resumelib.ResumeError("pass --fresh-context to enable --frontier")
+        self.frontier = self.frontier or stored_frontier
         stored_reconfirm_all = raw.get("reconfirm_all", False)
         if not isinstance(stored_reconfirm_all, bool):
             raise resumelib.ResumeError("invalid stored reconfirm_all")
@@ -1660,8 +1679,10 @@ class Pipeline:
                     )
             elif not (allow_overrides and confirmation_mode_overridden):
                 setattr(self, attr, value)
-        if self.confirm_legacy and self.confirm_debate:
+        if self.confirm_legacy and (self.confirm_debate or self.frontier):
             raise resumelib.ResumeError("invalid stored confirmation mode")
+        if self.agent_config_path is not None and self.frontier:
+            raise resumelib.ResumeError("--agent-config conflicts with --frontier; start a new run")
 
         stored_targets = raw.get("targets")
         if (
@@ -3827,6 +3848,8 @@ class Pipeline:
     ) -> list[str]:
         selection = self._agent_selection(phase, fallback=fallback)
         args = list(pre or [])
+        if self.frontier and phase == "confirm" and not any(arg.startswith("--repair-round=") for arg in args):
+            args.append("--frontier")
         if self.max_parallel is not None:
             args.append(f"--max-parallel={self.max_parallel}")
         args += [

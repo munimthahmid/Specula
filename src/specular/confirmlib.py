@@ -45,7 +45,7 @@ from typing import Any
 from urllib.parse import quote_from_bytes
 
 from specular import brief as modeling_brief
-from specular import confirm_first, persistent_findings, quota, resumelib, specs_export, summary_view
+from specular import confirm_first, persistent_findings, quota, resumelib, settle, specs_export, summary_view
 from specular.adapters.utils.final_answer import last_message_path, read_answer
 from specular.finding_reports import CLASSIFICATION, CONFIRMATION, record_path, unfenced, without_severity_fields
 from specular.notes import worker_notes_identity, worker_notes_section
@@ -193,6 +193,8 @@ class Finding:
     # Repair mode continues the same finding evidence instead of starting from
     # an empty confirmation context. Runtime-only: never serialized or hashed.
     repair_context: str = ""
+    # Why the group left this finding without a usable answer. Runtime-only.
+    unsettled: str = ""
 
     @property
     def id(self) -> str:
@@ -847,6 +849,7 @@ class ConfirmConfig:
     codex_profile: str | None = None
     # Antigravity CLI project name or ID (`agy --project NAME`); None = AGY_PROJECT or default.
     agy_project: str | None = None
+    frontier: bool = False
     # Runtime-only cursors survive this config's automatic rc75 retries. They
     # are deliberately absent from candidate/verdict fingerprints and disk.
     _policy_states: dict[tuple[str, ...], tuple[str, PolicyRetryState]] = field(
@@ -3280,6 +3283,8 @@ def _verdict_fingerprints(
             "repair_token": cfg.repair_token or f"repair-round:{cfg.repair_round}",
         }
     prompts = _prompt_sources()
+    if _settled_in_groups(cfg, f):
+        prompts["settle.md"] = (Path(__file__).parent / "prompts/confirmation/settle.md").read_text()
     identity = {
         "version": _VERDICT_FINGERPRINT_VERSION,
         "generation": confirmation_identity,
@@ -3291,7 +3296,7 @@ def _verdict_fingerprints(
         "rounds": cfg.rounds,
         "prompt_extra": cfg.prompt_extra,
         "max_turns": cfg.max_turns,
-        "tuning": _tuning_identity(cfg),
+        "tuning": _tuning_identity(replace(cfg, effort=_settle_effort(cfg)) if _settled_in_groups(cfg, f) else cfg),
         "prompts": prompts,
         "skill": _skill_identity(),
         **_worker_notes_identity(),
@@ -3489,6 +3494,24 @@ def _rewrite_stored_body(f: Finding, body: str) -> None:
     tmp.replace(vf)
 
 
+def _reused_outcome(cfg: ConfirmConfig, f: Finding) -> Outcome | None:
+    """The still valid conclusion of an earlier run, if this finding cites one."""
+    work = cfg.ws.work_dir(cfg.name).absolute()
+    receipt_path = work / persistent_findings.RECEIPTS / f"{f.id}.json"
+    if cfg.repair_round is not None or not receipt_path.is_file():
+        return None
+    try:
+        source, run_id, previous = persistent_findings.context(work)
+        receipt = json.loads(persistent_findings._bytes(work, f"{persistent_findings.RECEIPTS}/{f.id}.json"))
+        persistent_findings.validate_reuse(work, source, run_id, receipt, previous)
+        _log(f"  [{f.id}] {receipt['status']} — historical conclusion reused")
+        return Outcome(f, receipt["status"], True, 0, persistent_findings.reused_body(work, f.id))
+    except (OSError, ValueError, RuntimeError, KeyError) as exc:
+        _log(f"  [{f.id}] historical conclusion needs reanalysis: {exc}")
+        receipt_path.unlink(missing_ok=True)
+        return None
+
+
 def run_finding_safe(
     cfg: ConfirmConfig,
     f: Finding,
@@ -3501,20 +3524,9 @@ def run_finding_safe(
     malformed output — is recorded as an INCOMPLETE outcome (error.txt kept for
     diagnosis, and NOT cached so a later retry re-attempts it). It never propagates
     to discard the whole target's report: the rest of the batch still delivers."""
-    from specular import persistent_findings
-
-    work = cfg.ws.work_dir(cfg.name).absolute()
-    receipt_path = work / persistent_findings.RECEIPTS / f"{f.id}.json"
-    if cfg.repair_round is None and receipt_path.is_file():
-        try:
-            source, run_id, previous = persistent_findings.context(work)
-            receipt = json.loads(persistent_findings._bytes(work, f"{persistent_findings.RECEIPTS}/{f.id}.json"))
-            persistent_findings.validate_reuse(work, source, run_id, receipt, previous)
-            _log(f"  [{f.id}] {receipt['status']} — historical conclusion reused")
-            return Outcome(f, receipt["status"], True, 0, persistent_findings.reused_body(work, f.id))
-        except (OSError, ValueError, RuntimeError, KeyError) as exc:
-            _log(f"  [{f.id}] historical conclusion needs reanalysis: {exc}")
-            receipt_path.unlink(missing_ok=True)
+    reused = _reused_outcome(cfg, f)
+    if reused is not None:
+        return reused
     cached = _load_verdict(f, cfg)
     if cached is not None:
         resumelib.complete_prefix(("confirm", cfg.name, "finding", f.id))
@@ -3532,6 +3544,8 @@ def run_finding_safe(
                 _log(f"  WARNING: {f.id}: could not record the persistence note in verdict.json ({exc})")
         return cached
     try:
+        if _settled_in_groups(cfg, f):
+            raise ConfirmationFailed(f.unsettled or "its group gave no answer")
         lease = cfg.acquire_finding_lease(f)
         o = run_finding(cfg, f, _lease=lease)
         o.fingerprint = lease.fingerprint
@@ -4069,6 +4083,143 @@ def _settle_kept_issue_proposals(cfg: ConfirmConfig, kept: list[Finding], prior_
             _rewrite_stored_body(finding, prior.body)
         except (OSError, ValueError) as exc:
             _log(f"  WARNING: {finding.id}: could not record the persistence note in verdict.json ({exc})")
+
+
+def _settled_in_groups(cfg: ConfirmConfig, f: Finding) -> bool:
+    """Whether --frontier settles this finding together with others instead of giving it its own investigation.
+
+    Only defects that code analysis listed. A Scenario asks for a search, which needs an agent of its own."""
+    return (
+        cfg.frontier
+        and bool(cfg.repo_dir)
+        and cfg.repair_round is None
+        and not cfg.debate
+        and f.id.startswith("CR-D-")
+        and _source_kind(f) == "code-review"
+    )
+
+
+def _settle_effort(cfg: ConfirmConfig) -> str | None:
+    """Medium was as accurate as higher levels with Claude Opus 5.6. Other agents keep their own default."""
+    return "medium" if cfg.effort is None and cfg.adapter.stem == "claude-code" else cfg.effort
+
+
+def _settle_in_groups(cfg: ConfirmConfig, findings: list[Finding]) -> None:
+    """Let one fresh agent settle up to five findings at a time. Its answers become ordinary cached verdicts.
+
+    Raises RateLimited on exit 75."""
+    work = cfg.ws.work_dir(cfg.name).absolute()
+    pending = {
+        f.id: f
+        for f in findings
+        if _settled_in_groups(cfg, f) and _reused_outcome(cfg, f) is None and _load_verdict(f, cfg) is None
+    }
+    if not pending:
+        return
+    shared = cfg.acquire_shared_worktree() if cfg.worktree else None
+    repo = shared.path if shared else Path(cfg.repo_dir).absolute()
+    fingerprints = {
+        fid: _verdict_fingerprint(cfg, f, repo_override=shared.repo_identity if shared else None)
+        for fid, f in pending.items()
+    }
+    root = work / "confirmation" / ".groups"
+    # A retry keeps the logs and usage of earlier groups.
+    earlier = sum(1 for _ in root.glob("*")) if root.is_dir() else 0
+
+    def run(number: int, ids: list[str]) -> None:
+        folder = root / str(number)
+        settle.write_group(folder, repo)
+        cwd = _fresh_turn_cwd(Finding({"id": f"group-{number}"}, folder), "settle", 1)
+
+        def ask(name: str, prompt: str, resume_from: Path | None = None) -> dict[str, str]:
+            """Accept every usable answer and return what is wrong with the others."""
+            rc, reply = run_agent_blocking(
+                cfg.adapter,
+                prompt,
+                folder / f"{name}.prompt.md",
+                folder / f"{name}.log",
+                phase_key=PHASE_KEY,
+                work_dir=work,
+                gate_work_dir=folder,
+                cwd=cwd,
+                claude_alias=cfg.claude_alias,
+                max_turns=cfg.max_turns,
+                model=cfg.model,
+                effort=_settle_effort(cfg),
+                codex_profile=cfg.codex_profile,
+                agy_project=cfg.agy_project,
+                policy_retries=0 if resume_from else cfg.policy_retries,
+                transient_resumes=cfg.transient_resumes,
+                silence_timeout=cfg.silence_timeout,
+                resume_from=resume_from,
+            )
+            if rc == quota.RATE_LIMIT_RC:
+                raise RateLimited(f"{cfg.name} group {number}")
+            if rc != 0:
+                raise ConfirmationFailed(f"adapter exited {rc}")
+            open_ids = [fid for fid in ids if _load_verdict(pending[fid], cfg) is None]
+            try:
+                answers = settle.read_reply(reply)
+            except (ValueError, TypeError, KeyError) as exc:
+                return dict.fromkeys(open_ids, f"the reply is not the requested JSON object ({exc})")
+            errors = {}
+            for fid in open_ids:
+                try:
+                    if fid not in answers:
+                        raise ValueError("no entry in the reply")
+                    result = settle.settle(pending[fid].data, answers[fid], folder, repo)
+                    _accept_settled(cfg, pending[fid], result, fingerprints[fid])
+                except (OSError, ValueError, TypeError, RuntimeError) as exc:
+                    errors[fid] = str(exc)
+            return errors
+
+        _log(f"  Settling {len(ids)} finding(s) together: {', '.join(ids)}")
+        try:
+            errors = ask(
+                "settle",
+                render(
+                    "confirmation/settle",
+                    count=str(len(ids)),
+                    repo=str(repo),
+                    folder=str(folder),
+                    findings="\n".join(settle.describe(pending[fid].data) for fid in ids),
+                )
+                + cfg.prompt_extra,
+            )
+            session = folder / "settle.resume.json"
+            if errors and session.is_file():
+                listed = "\n".join(f"- {fid}: {error}" for fid, error in errors.items())
+                _log(f"  Asking group {number} to correct {', '.join(errors)}")
+                errors = ask("settle-fix", render("confirmation/settle-fix", errors=listed), session)
+        except ConfirmationFailed as exc:
+            errors = dict.fromkeys(ids, str(exc))
+        for fid, error in errors.items():
+            pending[fid].unsettled = error
+
+    split = settle.groups({fid: f.data for fid, f in pending.items()})
+    with ThreadPoolExecutor(max_workers=min(cfg.max_parallel, len(split))) as pool:
+        for future in [pool.submit(run, number, ids) for number, ids in enumerate(split, earlier + 1)]:
+            future.result()
+
+
+def _accept_settled(cfg: ConfirmConfig, f: Finding, result: settle.Settled, fingerprint: str) -> None:
+    """Publish one answer through the ordinary evidence files, validators and verdict cache."""
+    work = cfg.ws.work_dir(cfg.name)
+    f.fdir.mkdir(parents=True, exist_ok=True)
+    (work / "repro").mkdir(exist_ok=True)
+    for stale in _repro_files(cfg, f):
+        stale.unlink()
+    for name, content in result.files.items():
+        (work / name).write_text(content)
+    (f.fdir / "investigation.md").write_text(result.report)
+    (f.fdir / "issue.json").unlink(missing_ok=True)
+    if result.record:
+        persistent_findings.write_json(f.fdir / "issue.json", result.record)
+    _validate_final_artifacts(cfg, f, result.status)
+    outcome = Outcome(f, result.status, True, 0, _compose_evidence(result.report, []))
+    outcome.fingerprint = fingerprint
+    _save_verdict(outcome, cfg)
+    _log(f"  [{f.id}] {result.status}")
 
 
 def _interrupted_finding_ids(cfg: ConfirmConfig) -> list[str]:
@@ -6060,6 +6211,14 @@ def _drive_confirmation(cfg: ConfirmConfig, *, rate_limit_replay: bool = False) 
         for finding in findings:
             _log(f"    [{finding.id}] [DRY] would run confirmation")
         return 0
+    try:
+        _settle_in_groups(cfg, findings)
+    except RateLimited:
+        return _withhold(
+            cfg, "confirmation rate-limited — deliverable withheld for scheduler retry", quota.RATE_LIMIT_RC
+        )
+    except (ConfirmationFailed, OSError, ValueError) as exc:
+        return _withhold(cfg, f"confirmation failed ({exc}) — deliverable withheld")
     if not findings:
         if cfg.repair_round is None:
             preserved = [carried[finding.id] for finding in catalog if finding.id in carried]
