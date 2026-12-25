@@ -18,7 +18,7 @@ Code: `{{repo}}`, read-only. Your folder: `{{folder}}`. Look for earlier reports
 - `harmless today` A real defect, but something stops the harm. Name it.
 - `can't show here` A real defect that this machine can't show. Name what is missing.
 
-Prove each `real` bug with one Bash script `<id>.sh` in your folder. It finds the code through `SPECULAR_TARGET_REPO_DIR`, prints the wrong result and a normal case, and exits 0 only when the bug appears. Finish with `bash {{folder}}/replay.sh <id> ...`, which runs the scripts and writes `<id>.log`.
+Prove each `real` bug with one Bash script `<id>.sh` in your folder. It finds the code through `SPECULAR_TARGET_REPO_DIR`, prints the wrong result and a normal case, and exits 0 only when the bug appears. A maintainer who runs it once must see the bug, so repeat a race until it shows, within a minute if you can. Finish with `bash {{folder}}/replay.sh <id> ...`, which runs the scripts and writes `<id>.log`.
 
 Reply with JSON only, `{"bugs": [{...}]}`. The texts become the report for a maintainer who has never seen the claim.
 
