@@ -320,19 +320,19 @@ The early results are kept in `confirm-first/` in the target's output.
 
 ## Frontier LLMs
 
-Many steps of the default workflow were designed for weaker LLMs. If every phase uses a frontier LLM, such as Claude Opus or GPT Astra, `--frontier` (experimental) replaces some of them with simpler ones:
+Many steps of the default workflow were designed for weaker LLMs. If every phase uses a frontier LLM, such as Claude Opus or GPT Astra, `--workflow=frontier` (experimental) replaces some of them with simpler ones:
 
 ```bash
-specular run --frontier --artifact=/path/to/source "name|owner/repository|language|reference"
+specular run --workflow=frontier --artifact=/path/to/source "name|owner/repository|language|reference"
 ```
 
-It currently changes how the defects that code analysis lists are confirmed. By default each one gets its own agent. With `--frontier` one fresh agent settles up to five defects in nearby code. It decides whether each one is real, a false alarm, already reported, harmless today, or can't be shown on this machine, and proves every real bug with a test. Its answer is final.
+It currently changes how the defects that code analysis lists are confirmed. By default each one gets its own agent. With `--workflow=frontier` one fresh agent settles up to five defects in nearby code. It decides whether each one is real, a false alarm, already reported, harmless today, or can't be shown on this machine, and proves every real bug with a test. Its answer is final.
 
 Scenarios and model-checking findings still get their own agent.
 
 Claude Code settles defects at medium effort, which was as accurate as higher levels in our tests with Claude Opus 5.6. `--effort` overrides this.
 
-`--frontier` cannot be combined with `--agent-config`, `--legacy-confirm` or incremental CI. It does not change confirmation with `--confirm-debate` or in repair rounds.
+`--workflow=frontier` cannot be combined with `--agent-config`, `--legacy-confirm` or incremental CI. It does not change confirmation with `--confirm-debate` or in repair rounds.
 
 ## Hybrid agent configuration
 
@@ -671,7 +671,7 @@ specular run [options] "name|owner/repository|language|reference"
 | `--phase-time-limit=PHASE=MIN,...` | Stop the run when a phase has run for `MIN` minutes, for example `harness=120,validate=600`; phases left out have no limit. The time starts again each time the phase starts, such as for each repair round. It includes model checking and rate-limit waits during the phase, and all targets of the run share it. Phase names are those of the [hybrid agent configuration](#hybrid-agent-configuration), plus `incremental` for incremental CI; `validate` does not cover `repair`. With `--run-id`, a new value replaces all earlier limits |
 | `--enable-reviews` | Enable reviews between steps |
 | `--legacy-confirm` | Use one confirmation agent instead of per-finding agents |
-| `--frontier` | Use [simpler steps for frontier LLMs](#frontier-llms) (experimental) |
+| `--workflow=MODE` | `standard` (default), or `frontier` (experimental) for [simpler steps with frontier LLMs](#frontier-llms) |
 | `--confirm-first=MODE` | Confirm the code-analysis bug candidates before modeling; see [Confirm bugs during code analysis](#confirm-bugs-during-code-analysis) |
 | `--confirm-debate` | Add the adversarial confirmation debate in parallel Phase 4 mode |
 | `--orchestration=MODE` | `phased` (default) runs one agent session per step; `single-session` (experimental) runs analysis through validation in one agent session per target and rejects options it does not support |

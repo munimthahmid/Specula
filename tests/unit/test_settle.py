@@ -1,4 +1,4 @@
-"""With --frontier one agent settles several findings, and its answer is final."""
+"""With --workflow=frontier one agent settles several findings, and its answer is final."""
 
 from __future__ import annotations
 
@@ -229,13 +229,29 @@ def test_groups_are_small_even_and_follow_the_code() -> None:
 
 def test_the_option_reaches_confirmation_and_survives_a_resume() -> None:
     pipeline, restored = pipelinelib.Pipeline(), pipelinelib.Pipeline()
-    assert pipeline.parse_args(["--frontier", "T|g|l|r"]) is None and restored.parse_args([]) is None
+    assert pipeline.parse_args(["--workflow=frontier", "T|g|l|r"]) is None and restored.parse_args([]) is None
     restored._restore_resume_configuration(pipeline._resume_configuration_document())
-    assert "--frontier" in restored._phase_args(["T"], phase="confirm")
+    assert "--workflow=frontier" in restored._phase_args(["T"], phase="confirm")
     for phase in ("analyze", "specgen", "harness", "validate", "classify", "repair"):
-        assert "--frontier" not in restored._phase_args(["T"], phase=phase)
-    assert "--frontier" not in restored._phase_args(["T"], pre=["--repair-round=1"], phase="confirm")
-    assert pipelinelib.Pipeline().parse_args(["--legacy-confirm", "--frontier"]) == 1
+        assert "--workflow=frontier" not in restored._phase_args(["T"], phase=phase)
+    assert "--workflow=frontier" not in restored._phase_args(["T"], pre=["--repair-round=1"], phase="confirm")
+    assert pipelinelib.Pipeline().parse_args(["--legacy-confirm", "--workflow=frontier"]) == 1
+
+
+def test_a_run_keeps_its_workflow_unless_it_starts_fresh(capsys: pytest.CaptureFixture[str]) -> None:
+    assert pipelinelib.Pipeline().parse_args(["--workflow=frontie", "T|g|l|r"]) == 1
+    assert "standard or frontier" in capsys.readouterr().err
+    phase = phaselib.BugConfirmationPhase()
+    assert "standard or frontier" in str(phase.validate_options({"workflow": "frontie"}))
+    for first, then in (("frontier", "standard"), ("standard", "frontier")):
+        original, resumed = pipelinelib.Pipeline(), pipelinelib.Pipeline()
+        assert original.parse_args([f"--workflow={first}", "T|g|l|r"]) is None
+        assert resumed.parse_args([f"--workflow={then}"]) is None
+        stored = original._resume_configuration_document()
+        with pytest.raises(resumelib.ResumeError, match=f"uses the {first} workflow; pass --fresh-context"):
+            resumed._restore_resume_configuration(stored)
+        resumed._restore_resume_configuration(stored, allow_overrides=True)
+        assert resumed.workflow == then
 
 
 def test_hybrid_runs_keep_the_ordinary_workflow(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -243,12 +259,12 @@ def test_hybrid_runs_keep_the_ordinary_workflow(tmp_path: Path, capsys: pytest.C
     profile = {"agent": "codex", "model": "gpt-6.3-astra", "effort": "xhigh"}
     config.write_text(json.dumps({"version": 1, "default_profile": "main", "profiles": {"main": profile}}))
     hybrid = f"--agent-config={config}"
-    for argv in ([hybrid, "--frontier", "T"], ["--frontier", hybrid, "T"]):
+    for argv in ([hybrid, "--workflow=frontier", "T"], ["--workflow=frontier", hybrid, "T"]):
         assert pipelinelib.Pipeline().parse_args(argv) == 1
-        assert "--agent-config conflicts with --frontier" in capsys.readouterr().err
+        assert "--agent-config conflicts with --workflow=frontier" in capsys.readouterr().err
     # --fresh-context can change agents or enable the option, but never end up with both.
-    for first, then in ((hybrid, "--frontier"), ("--frontier", hybrid)):
+    for first, then in ((hybrid, "--workflow=frontier"), ("--workflow=frontier", hybrid)):
         original, resumed = pipelinelib.Pipeline(), pipelinelib.Pipeline()
         assert original.parse_args([first, "T|g|l|r"]) is None and resumed.parse_args([then]) is None
-        with pytest.raises(resumelib.ResumeError, match="--agent-config conflicts with --frontier"):
+        with pytest.raises(resumelib.ResumeError, match="--agent-config conflicts with --workflow=frontier"):
             resumed._restore_resume_configuration(original._resume_configuration_document(), allow_overrides=True)

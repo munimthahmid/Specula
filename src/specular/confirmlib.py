@@ -4086,7 +4086,7 @@ def _settle_kept_issue_proposals(cfg: ConfirmConfig, kept: list[Finding], prior_
 
 
 def _settled_in_groups(cfg: ConfirmConfig, f: Finding) -> bool:
-    """Whether --frontier settles this finding together with others instead of giving it its own investigation.
+    """Whether --workflow=frontier settles this finding together with others instead of giving it its own investigation.
 
     Only defects that code analysis listed. A Scenario asks for a search, which needs an agent of its own."""
     return (
