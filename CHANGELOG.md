@@ -51,6 +51,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Stopping a TLC run started with `run_model_check.sh` or `start_background.sh` now kills TLC 5 seconds later if it ignores the stop signal, for example because Java hangs. Before, the wrapper waited on it forever and TLC kept its memory reservation.
 - When TLC does not stop at its time limit, for example because Java hangs, Specular now kills it 5 seconds later. Before, it kept running and held its memory reservation.
 - Processes that a bug-confirmation agent leaves running when its turn ends are now stopped with the turn, including commands that Claude Code ran in sessions of their own. Before, they kept running after the turn succeeded and could still change its output.
+- Codex token counts and cost estimates now include the requests that compact the context. Long runs now also get a cost estimate with models whose price depends on the size of a request. Before, the cost was `N/A` once the whole run passed that size.
 
 ## [1.7.1] - 2026-12-19
 

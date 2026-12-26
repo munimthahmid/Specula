@@ -814,6 +814,35 @@ class CodexAdapter(AdapterCase):
         self.assertTrue(usage["pricing_version"])
         self.assertFalse(sentinel.exists())
 
+    def test_usage_includes_requests_that_compact_the_context(self) -> None:
+        base = self.sandbox()
+        session = "019f0000-0000-7000-8000-000000000005"
+        request = {"input_tokens": 200_000, "cached_input_tokens": 0, "output_tokens": 0, "reasoning_output_tokens": 0}
+        record = {"type": "token_usage_record", "payload": {"model": "gpt-5.5", "usage": request}}
+        sessions = base / ".codex/sessions/2026/01/01"
+        sessions.mkdir(parents=True)
+        (sessions / f"rollout-2026-01-01T00-00-00-{session}.jsonl").write_text((json.dumps(record) + "\n") * 3)
+        fixture = "\n".join(
+            [
+                json.dumps({"type": "thread.started", "thread_id": session}),
+                json.dumps({"type": "turn.completed", "usage": dict(request, input_tokens=400_000)}),
+            ]
+        )
+        for home in ({}, {"CODEX_HOME": str(base / ".codex")}):
+            result = self.run_adapter(
+                self.CMD,
+                [*self.base_flags(base), "--model=gpt-5.5"],
+                fake_name="codex",
+                fixture_text=fixture,
+                env_extra={"SPECULAR_PRICING_AUTO_UPDATE": "off", **home},
+                run_dir=base,
+            )
+            self.assertEqual(result["returncode"], 0, result["stderr"])
+            usage = json.loads((base / "out.usage.json").read_text())
+            self.assertEqual(usage["usage"], dict(request, input_tokens=600_000, total_tokens=600_000))
+            self.assertAlmostEqual(usage["total_cost_usd"], 3 * 0.2 * 5)
+            self.assertTrue(usage["cost_complete"])
+
     def test_unpriced_turn_keeps_native_tokens_without_cost(self) -> None:
         for flags, cache_write in (
             ([], 0),
