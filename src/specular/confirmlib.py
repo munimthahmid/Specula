@@ -95,6 +95,15 @@ REPAIR_KEPT = frozenset(CANON) - {"PENDING REPAIR"}
 # findings.json key in which Phase 3 names the repair requests that changed a finding.
 REPAIR_AFFECTED_KEY = "affected_by_repair"
 VALID_SOURCES = {"model-checking", "code-review"}
+# Claude Code is missing because Specular passes it a level of its own.
+ADAPTER_EFFORT_ENV = {
+    "agy": "AGY_EFFORT",
+    "codex": "CODEX_EFFORT",
+    "cursor-cli": "CURSOR_EFFORT",
+    "kiro-cli": "KIRO_EFFORT",
+    "opencode": "OPENCODE_EFFORT",
+    "pi": "PI_EFFORT",
+}
 ID_CHARS = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")
 _CACHE_VERSION = 3
 _VERDICT_FINGERPRINT_VERSION = 4  # Invalidate verdicts saved before snapshot binding.
@@ -3072,14 +3081,7 @@ def _tuning_identity(cfg: ConfirmConfig) -> dict[str, dict[str, str | None]]:
         # run_agent_blocking explicitly injects max, overriding CLAUDE_EFFORT.
         effort = {"source": "specular-default", "value": "max"}
     else:
-        effort_env = {
-            "agy": "AGY_EFFORT",
-            "codex": "CODEX_EFFORT",
-            "cursor-cli": "CURSOR_EFFORT",
-            "kiro-cli": "KIRO_EFFORT",
-            "opencode": "OPENCODE_EFFORT",
-            "pi": "PI_EFFORT",
-        }.get(adapter)
+        effort_env = ADAPTER_EFFORT_ENV.get(adapter)
         effort_value = (os.environ.get(effort_env) or None) if effort_env is not None else None
         effort = {
             "source": effort_env if effort_value is not None else "adapter-default",
@@ -4088,15 +4090,29 @@ def _settle_kept_issue_proposals(cfg: ConfirmConfig, kept: list[Finding], prior_
 def _settled_in_groups(cfg: ConfirmConfig, f: Finding) -> bool:
     """Whether --workflow=frontier settles this finding together with others instead of giving it its own investigation.
 
-    Only defects that code analysis listed. A Scenario asks for a search, which needs an agent of its own."""
+    Defects that code analysis listed or that a model shows. A Scenario asks for a search, which needs an agent of
+    its own."""
     return (
         cfg.frontier
         and bool(cfg.repo_dir)
         and cfg.repair_round is None
         and not cfg.debate
-        and f.id.startswith("CR-D-")
-        and _source_kind(f) == "code-review"
+        and (f.id.startswith("CR-D-") or _source_kind(f) == "model-checking")
     )
+
+
+def _accept_modeling(cfg: ConfirmConfig, pending: dict[str, Finding], repo: Path, fingerprints: dict[str, str]) -> None:
+    """Take the answers of the agent that modeled the system. What it did not prove stays pending."""
+    work = cfg.ws.work_dir(cfg.name).absolute()
+    answers = _expected_mc_ids(work / "spec")[0] or {}
+    for fid in [fid for fid in pending if fid in answers and answers[fid].get("answer")]:
+        try:
+            result = settle.settle(pending[fid].data, answers[fid], work / "modeling", repo)
+            _accept_settled(cfg, pending[fid], result, fingerprints[fid])
+        except (OSError, ValueError, TypeError, RuntimeError) as exc:
+            _log(f"  [{fid}] settling it again, its answer can't be used: {exc}")
+        else:
+            del pending[fid]
 
 
 def _settle_effort(cfg: ConfirmConfig) -> str | None:
@@ -4106,9 +4122,9 @@ def _settle_effort(cfg: ConfirmConfig) -> str | None:
 
 
 def _settle_in_groups(cfg: ConfirmConfig, findings: list[Finding]) -> None:
-    """Let one fresh agent settle up to five findings at a time. Its answers become ordinary cached verdicts.
+    """Keep what modeling proved, then let one fresh agent settle up to five findings at a time.
 
-    Raises RateLimited on exit 75."""
+    The answers become ordinary cached verdicts. Raises RateLimited on exit 75."""
     work = cfg.ws.work_dir(cfg.name).absolute()
     pending = {
         f.id: f
@@ -4123,6 +4139,9 @@ def _settle_in_groups(cfg: ConfirmConfig, findings: list[Finding]) -> None:
         fid: _verdict_fingerprint(cfg, f, repo_override=shared.repo_identity if shared else None)
         for fid, f in pending.items()
     }
+    _accept_modeling(cfg, pending, repo, fingerprints)
+    if not pending:
+        return
     root = work / "confirmation" / ".groups"
     # A retry keeps the logs and usage of earlier groups.
     earlier = sum(1 for _ in root.glob("*")) if root.is_dir() else 0
@@ -4215,6 +4234,9 @@ def _accept_settled(cfg: ConfirmConfig, f: Finding, result: settle.Settled, fing
     (f.fdir / "investigation.md").write_text(result.report)
     (f.fdir / "issue.json").unlink(missing_ok=True)
     if result.record:
+        if _source_kind(f) == "model-checking":
+            models = [p for p in sorted((work / "spec").glob("*.tla")) if "_TTrace_" not in p.name]
+            result.record["dependencies"] += [{"root": "work", "path": f"spec/{p.name}"} for p in models]
         persistent_findings.write_json(f.fdir / "issue.json", result.record)
     _validate_final_artifacts(cfg, f, result.status)
     outcome = Outcome(f, result.status, True, 0, _compose_evidence(result.report, []))

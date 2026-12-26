@@ -60,7 +60,7 @@ class Agent:
         if isinstance(reply, int):
             return reply, ""
         if self.script:
-            for fid in ("CR-D-3", "CR-D-1"):
+            for fid in ("CR-D-3", "CR-D-1", "MC-1"):
                 (log.parent / f"{fid}.sh").write_text(self.script)
                 subprocess.run(["sh", str(log.parent / "replay.sh"), fid], check=True, capture_output=True)
         log.with_suffix(".resume.json").write_text("{}")
@@ -92,7 +92,7 @@ def confirm(cfg: C.ConfirmConfig, agent: Agent) -> int:
 
 
 def statuses(cfg: C.ConfirmConfig) -> dict[str, str]:
-    paths = (cfg.ws.work_dir("T") / "confirmation").glob("CR-*/verdict.json")
+    paths = (cfg.ws.work_dir("T") / "confirmation").glob("*/verdict.json")
     return {path.parent.name: json.loads(path.read_text())["status"] for path in paths}
 
 
@@ -192,12 +192,13 @@ def test_failures_and_rate_limits_judge_nothing(cfg: C.ConfirmConfig) -> None:
 @pytest.mark.parametrize("setting", [{"debate": True}, {"frontier": False}, {"repair_round": 1}, {"repo_dir": ""}])
 def test_other_modes_keep_one_investigation_per_finding(cfg: C.ConfirmConfig, setting: dict[str, Any]) -> None:
     finding = C.Finding({"id": "CR-D-1", "source": "code-review"}, cfg.ws.work_dir("T") / "confirmation/CR-D-1")
-    assert C._settled_in_groups(cfg, finding)
-    for fid, source in (("MC-1", "model-checking"), ("CR-3", "code-review")):  # a counterexample and a Scenario
-        assert not C._settled_in_groups(cfg, C.Finding({"id": fid, "source": source}, finding.fdir))
+    counterexample = C.Finding({"id": "MC-1", "source": "model-checking"}, finding.fdir)
+    scenario = C.Finding({"id": "CR-3", "source": "code-review"}, finding.fdir)
+    assert C._settled_in_groups(cfg, finding) and C._settled_in_groups(cfg, counterexample)
+    assert not C._settled_in_groups(cfg, scenario)
     for key, value in setting.items():
         setattr(cfg, key, value)
-    assert not C._settled_in_groups(cfg, finding)
+    assert not C._settled_in_groups(cfg, finding) and not C._settled_in_groups(cfg, counterexample)
 
 
 def test_a_claim_without_a_location_can_still_be_a_false_alarm(tmp_path: Path) -> None:
@@ -235,6 +236,125 @@ def test_every_agent_uses_medium_unless_the_user_chose_a_level(
     assert confirm(cfg, Agent([answer("CR-D-1"), answer("CR-D-3")])) == 0
 
 
+def modeled(cfg: C.ConfirmConfig, **changes: Any) -> None:
+    """The outputs of the modeling agent for one defect, which consolidation listed beside a ledger defect."""
+    work = cfg.ws.work_dir("T")
+    settle.write_group(work / "modeling", Path(str(cfg.repo_dir)))
+    (work / "modeling/MC-1.sh").write_text(SCRIPT)
+    subprocess.run(["sh", str(work / "modeling/replay.sh"), "MC-1"], check=True, capture_output=True)
+    (work / "spec/output").mkdir()
+    (work / "spec/output/resume.out").write_text("Invariant Total is violated.")
+    (work / "spec/MC.tla").write_text("---- MODULE MC ----\n====\n")
+    entry = {
+        **answer("MC-1"),
+        "source": "model-checking",
+        "invariant": "Total",
+        "config": "MC.cfg",
+        "counterexample": "spec/output/resume.out",
+        "affected_code": ["report.py:3"],
+        "summary": "Resume, then count",
+        **changes,
+    }
+    (work / "spec/findings.json").write_text(json.dumps({"workflow_complete": True, "findings": [entry]}))
+    path = work / "spec/candidates.json"
+    listed = json.loads(path.read_text())["findings"][:1]
+    claim = {k: entry[k] for k in ("id", "source", "title", "invariant", "counterexample", "affected_code", "summary")}
+    path.write_text(json.dumps({"findings": [claim, *listed]}))
+    C._write_candidate_cache(cfg, path)
+
+
+def test_what_modeling_proved_needs_no_second_agent(cfg: C.ConfirmConfig) -> None:
+    modeled(cfg, novelty="KNOWN (cite: issue 7; fix-status: unfixed)", trials="1/1 (deterministic)")
+    work = cfg.ws.work_dir("T")
+    agent = Agent([answer("CR-D-1")])
+    assert confirm(cfg, agent) == 0
+    assert len(agent.prompts) == 1 and "MC-1" not in agent.prompts[0]
+    assert statuses(cfg) == {"CR-D-1": "REPRODUCED", "MC-1": "REPRODUCED"}
+    report = (work / "confirmation/MC-1/investigation.md").read_text()
+    assert "- **Source**: MC\n" in report and "resumed 2" in report and "| Public API | 1/1 |" in report
+    assert (work / "repro/test_bugMC-1_settled.sh").read_text() == SCRIPT
+    record = persistent_findings.validate_issue_proposal(
+        work, work / "confirmation/MC-1/issue.json", source_kind="model-checking"
+    )
+    assert record["invariants"] == ["Total"]
+
+
+@pytest.mark.parametrize("changes", [{"wrong": "resumed 3"}, {"answer": "already reported"}, {"answer": ""}])
+def test_what_modeling_did_not_prove_is_settled_with_the_others(cfg: C.ConfirmConfig, changes: dict[str, str]) -> None:
+    modeled(cfg, **changes)
+    agent = Agent([answer("CR-D-1"), answer("MC-1", "false alarm")])
+    assert confirm(cfg, agent) == 0
+    assert agent.prompts[0].startswith("# Settle 2 suspected bugs") and "spec/output/resume.out" in agent.prompts[0]
+    assert statuses(cfg) == {"CR-D-1": "REPRODUCED", "MC-1": "FALSE POSITIVE"}
+
+
+def test_one_agent_models_with_only_the_brief(cfg: C.ConfirmConfig, monkeypatch: pytest.MonkeyPatch) -> None:
+    phase, work = phaselib.SpecValidationPhase(), cfg.ws.work_dir("T")
+    monkeypatch.setattr(cfg.ws, "find_repo_dir", lambda name: Path(str(cfg.repo_dir)))
+    cfg.ws.opts = {"workflow": "frontier"}
+    assert not phase.check(cfg.ws, ["T"])
+    (work / "modeling-brief.md").write_text("Can resuming count a row twice?")
+    assert phase.check(cfg.ws, ["T"])
+    prompt = phase.build_prompt(cfg.ws, "T")
+    assert prompt.startswith("# Model T\n") and str(work / "modeling-brief.md") in prompt
+    assert (work / "modeling/replay.sh").is_file()
+
+    cfg.ws.opts["second-look"] = True
+    assert not phase.check(cfg.ws, ["T"])  # there is nothing to look at yet
+    (work / "spec/findings.json").write_text("{}")
+    assert phase.check(cfg.ws, ["T"])
+    second = phase.build_prompt(cfg.ws, "T")
+    assert second.startswith("# What was missed in T?\n") and second.endswith(prompt[prompt.index("## Leave behind") :])
+    log = phase.agent_files(cfg.ws, "T")["log"]
+    assert log.name == "second-look.log"
+    log.write_text("")
+    phase.prepare_fresh_outputs(cfg.ws, "T")
+    assert log.is_file()
+    del cfg.ws.opts["second-look"]
+    phase.prepare_fresh_outputs(cfg.ws, "T")
+    assert not log.exists()  # new models need a new second look
+    assert "--workflow=frontier" in str(phase.validate_options({"second-look": True}))
+
+    assert "standard or frontier" in str(phase.validate_options({"workflow": "frontie"}))
+    assert "--repair" in str(phase.validate_options({"workflow": "frontier", "repair": True}))
+    monkeypatch.delenv("CODEX_EFFORT", raising=False)
+    assert phase.default_effort("codex", {"workflow": "frontier"}) == "medium"
+    assert phase.default_effort("codex", {}) is None
+    monkeypatch.setenv("CODEX_EFFORT", "high")
+    assert phase.default_effort("codex", {"workflow": "frontier"}) is None
+
+
+def test_modeling_and_the_second_look_replace_three_phases(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    started: list[tuple[str, bool]] = []
+
+    def phase(self: Any, banner: str, script: str, args: list[str]) -> None:
+        assert ("--workflow=frontier" in args) == (self.byom_path is None)
+        started.append((script, "--second-look" in args))
+
+    monkeypatch.setattr(pipelinelib.Pipeline, "_phase", phase)
+    monkeypatch.setattr(pipelinelib.Pipeline, "advance_confirmation_generation", lambda self, number: None)
+    monkeypatch.setattr(pipelinelib.Pipeline, "get_work_dir", lambda self, name: str(tmp_path))
+    pipeline = pipelinelib.Pipeline()
+    assert pipeline.parse_args(["--workflow=frontier", "T|g|l|r"]) is None
+    launcher = "launch_spec_validation.sh"
+    pipeline.run_phase3_validation()
+    assert started == [(launcher, False), (launcher, True)]
+
+    pipeline._manual_resume_phase = "spec_validation"
+    started.clear()
+    pipeline.run_phase3_validation()  # stopped while modeling
+    assert started == [(launcher, False), (launcher, True)]
+    (tmp_path / "second-look.log").write_text("")
+    started.clear()
+    pipeline.run_phase3_validation()  # stopped during the second look
+    assert started == [(launcher, True)]
+
+    pipeline.byom_path = tmp_path
+    started.clear()
+    pipeline.run_phase3_validation()
+    assert started == [(launcher, False)]
+
+
 def test_groups_are_small_even_and_follow_the_code() -> None:
     found = {f"CR-D-{i}": {"affected_code": [f"{'b' if i % 2 else 'a'}.py:{i * 10}"]} for i in range(1, 8)}
     split = settle.groups(found)
@@ -242,12 +362,15 @@ def test_groups_are_small_even_and_follow_the_code() -> None:
     assert settle.groups({"CR-1": {}}) == [["CR-1"]]
 
 
-def test_the_option_reaches_confirmation_and_survives_a_resume() -> None:
+def test_the_option_reaches_its_phases_and_survives_a_resume(tmp_path: Path) -> None:
     pipeline, restored = pipelinelib.Pipeline(), pipelinelib.Pipeline()
     assert pipeline.parse_args(["--workflow=frontier", "T|g|l|r"]) is None and restored.parse_args([]) is None
     restored._restore_resume_configuration(pipeline._resume_configuration_document())
-    assert "--workflow=frontier" in restored._phase_args(["T"], phase="confirm")
-    for phase in ("analyze", "specgen", "harness", "validate", "classify", "repair"):
+    for phase in ("confirm", "validate"):
+        assert "--workflow=frontier" in restored._phase_args(["T"], phase=phase)
+    restored.byom_path = tmp_path  # supplied models go through the standard phases
+    assert "--workflow=frontier" not in restored._phase_args(["T"], phase="validate")
+    for phase in ("analyze", "specgen", "harness", "classify", "repair"):
         assert "--workflow=frontier" not in restored._phase_args(["T"], phase=phase)
     assert "--workflow=frontier" not in restored._phase_args(["T"], pre=["--repair-round=1"], phase="confirm")
     assert pipelinelib.Pipeline().parse_args(["--legacy-confirm", "--workflow=frontier"]) == 1

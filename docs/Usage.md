@@ -329,13 +329,20 @@ The default workflow, `standard`, guides the agent closely so that it also works
 specular run --workflow=frontier --model=claude-opus-5-6 --artifact=/path/to/source "name|owner/repository|language|reference"
 ```
 
-It currently changes how the defects that code analysis lists are confirmed:
+It changes two parts of a run.
 
-- **One agent for several defects.** By default each defect gets its own agent. Here one fresh agent settles up to five defects in nearby code, and its answer is final.
-- **Clear answers.** Each defect is real, a false alarm, already reported, harmless today, or can't be shown on this machine. The agent proves every real bug with a test.
-- **Medium effort.** This step uses `medium` unless you set `--effort`, `SPECULAR_EFFORT` or the agent's own effort variable. The other steps keep their effort.
+**Modeling.** Two agents replace spec generation, harness generation, validation and the confirmation of each model-checking finding:
 
-Scenarios and model-checking findings still get one agent each. So far we have measured this workflow with Claude Opus 5.6.
+1. The first agent settles the open questions of the analysis and hunts for more. It writes the TLA+ models it needs, checks them against recorded runs of the real code, and turns every counterexample into a failing test of the real code.
+2. A fresh agent then looks only for what the first one missed.
+
+`spec/bug-report.md` lists every open question and every assert in the code as `holds`, `breaks` or `not modelled`. The tests are in `modeling/`. These runs have no `base.tla`, `Trace.tla` or `harness/`. With `--byom`, modeling keeps the standard phases.
+
+**Confirmation of the defects that code analysis lists.** One fresh agent settles up to five defects in nearby code, and its answer is final. Each defect is real, a false alarm, already reported, harmless today, or can't be shown on this machine. The agent proves every real bug with a test. Scenarios still get one agent each.
+
+Both parts use `medium` effort unless you set `--effort`, `SPECULAR_EFFORT` or the agent's own effort variable. The other steps keep their effort. So far we have measured this workflow with Claude Opus 5.6.
+
+To repeat only the modeling of a finished analysis, run `specular validate --workflow=frontier`, and then again with `--second-look`.
 
 `--workflow=frontier` cannot be combined with `--agent-config`, `--legacy-confirm` or incremental CI. It does not change confirmation with `--confirm-debate` or in repair rounds.
 

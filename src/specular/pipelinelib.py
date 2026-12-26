@@ -211,7 +211,8 @@ Options:
   --legacy-confirm       Phase 4a: single-agent confirmation instead of the default parallel per-finding
   --workflow=MODE        standard (default), or frontier (experimental): fewer, larger steps that cost less. Use
                          frontier only if every phase runs on a frontier LLM such as Claude Opus 5.6 or GPT-6.3 Astra.
-                         For now one agent settles up to five code-analysis findings together, at medium effort
+                         One agent models, hunts and proves its bugs, a second looks for what it missed, and one agent
+                         settles up to five code-analysis findings together, all at medium effort
   --confirm-debate       Phase 4a: add the adversarial Challenger debate (parallel mode; default off)
   --max-repair-rounds=N  Global repair-loop round cap; unresolved requests are then filed under deferred/ (default: 10; 0 = unlimited)
   --reconfirm-all        Repair loop: confirm every current violation again after each repair, instead of
@@ -3857,7 +3858,11 @@ class Pipeline:
         selection = self._agent_selection(phase, fallback=fallback)
         args = list(pre or [])
         repair = any(arg.startswith("--repair-round=") for arg in args)
-        if self.workflow == "frontier" and phase == "confirm" and not repair:
+        if (
+            self.workflow == "frontier"
+            and not repair
+            and (phase == "confirm" or phase == "validate" and self._one_modeler)
+        ):
             args.append("--workflow=frontier")
         if self.max_parallel is not None:
             args.append(f"--max-parallel={self.max_parallel}")
@@ -4114,6 +4119,11 @@ class Pipeline:
         ]
         self._phase(f"REVIEW: {phase}", "launch_review.sh", args)
 
+    @property
+    def _one_modeler(self) -> bool:
+        """Whether one agent does the work of Phases 2, 2.5 and 3. Supplied models (BYOM) keep the standard phases."""
+        return self.workflow == "frontier" and self.byom_path is None
+
     def run_phase2_specgen(self) -> None:
         self._phase(
             "PHASE 2: SPEC GENERATION",
@@ -4129,11 +4139,23 @@ class Pipeline:
         )
 
     def run_phase3_validation(self) -> None:
-        self._phase(
-            "PHASE 3: SPEC VALIDATION (trace validation + invariant checking + bug hunting)",
-            "launch_spec_validation.sh",
-            self._phase_args(self.extract_names(), phase="validate"),
-        )
+        launcher, args = "launch_spec_validation.sh", self._phase_args(self.extract_names(), phase="validate")
+        if self._one_modeler:
+            # The second look starts only after modeling has finished, so a run stopped there continues there.
+            stopped_later = self._manual_resume_phase == "spec_validation" and any(
+                (Path(self.get_work_dir(name)) / "second-look.log").is_file() for name in self.extract_names()
+            )
+            if stopped_later:
+                log("Modeling is finished, continuing with the second look")
+            else:
+                self._phase("PHASES 2-3: MODELING (one agent models, hunts and proves)", launcher, args)
+            self._phase(
+                "PHASES 2-3: SECOND LOOK (a fresh agent hunts for what it missed)", launcher, ["--second-look", *args]
+            )
+        else:
+            self._phase(
+                "PHASE 3: SPEC VALIDATION (trace validation + invariant checking + bug hunting)", launcher, args
+            )
         self.advance_confirmation_generation(0)
 
     def _confirm_first_phase4_args(self) -> list[str]:
@@ -4593,6 +4615,16 @@ class Pipeline:
         headline = output_contract.trace_coverage_headline(work_dir)
         return [f"  - {headline}"] if headline else []
 
+    @staticmethod
+    def _one_modeler_summary_line(work_dir: Path) -> str:
+        """Modeling with --workflow=frontier, judged by its report and findings."""
+        try:
+            count = len(json.loads((work_dir / "spec" / "findings.json").read_text())["findings"])
+        except (OSError, ValueError, KeyError, TypeError):
+            return "- **Phases 2–3 (Modeling)**: MISSING"
+        second = "with" if (work_dir / "second-look.log").is_file() else "without"
+        return f"- **Phases 2–3 (Modeling)**: OK ({count} finding{'s' * (count != 1)}, {second} a second look)"
+
     def _single_session_summary_lines(self, work_dir: Path) -> list[str]:
         """Phase 2-3 lines of a single-session run, judged by its required outputs only."""
         spec_dir = work_dir / "spec"
@@ -4673,6 +4705,8 @@ class Pipeline:
                 out.append("- **Phases 2–3 (Modeling)**: not part of this run (--confirm-first=only)")
             elif advisory:
                 out += self._single_session_summary_lines(work_dir)
+            elif self._one_modeler:
+                out.append(self._one_modeler_summary_line(work_dir))
             else:
                 spec_count = sum(
                     (spec_dir / f).is_file() for f in ("base.tla", "MC.tla", "Trace.tla", "instrumentation-spec.md")
@@ -4763,6 +4797,7 @@ class Pipeline:
                 spec_dir / "review-specgen.log",
                 work_dir / "harness-gen.log",
                 work_dir / "spec-validation.log",
+                work_dir / "second-look.log",
                 spec_dir / "quick-mc.log",
                 spec_dir / "review-validation.log",
                 work_dir / "bug-confirmation.log",
@@ -4975,7 +5010,9 @@ class Pipeline:
         elif self.confirm_first == "only":
             log("Confirm first (only): Phases 2, 2.5, and 3 and the repair loop are not part of this run")
 
-        if not self.skip_specgen:
+        if self._one_modeler and self.confirm_first != "only":
+            log("Modeling replaces Phases 2, 2.5 and 3 (--workflow=frontier)")
+        elif not self.skip_specgen:
             with self.resource_phase("phase2", names):
                 self.wait_for_phase_quota("specgen")
                 self.run_phase2_specgen()
@@ -4983,11 +5020,11 @@ class Pipeline:
         elif self.confirm_first != "only":
             log("Skipping Phase 2 (--skip-specgen)")
 
-        if not self.skip_harness:
+        if not self.skip_harness and not self._one_modeler:
             with self.resource_phase("phase2_5", names):
                 self.wait_for_phase_quota("harness")
                 self.run_phase2_5_harness()
-        elif self.confirm_first != "only":
+        elif self.confirm_first != "only" and not self._one_modeler:
             log("Skipping Phase 2.5 (--skip-harness)")
 
         # Resume OPEN repairs before ordinary Phase 3. An unfinished Phase 4

@@ -266,6 +266,9 @@ def render_target_index(name: str, work_dir: Path, *, pipeline_log: Path | None 
     # A single-session main session (unless SPECULAR_STRICT_OUTPUTS=on) writes the
     # advisory documents only when useful: omit absent ones, not "Not available".
     optional = not output_contract.strict() and _is_file_under(work_dir, work_dir / output_contract.MAIN_STATE_FILE)
+    # Modeling with --workflow=frontier never writes them.
+    frontier = _is_file_under(work_dir, work_dir / "modeling" / "replay.sh")
+    optional = optional or frontier
     steps = (
         (
             (("Modeling brief", work_dir / "modeling-brief.md", False),),
@@ -297,9 +300,13 @@ def render_target_index(name: str, work_dir: Path, *, pipeline_log: Path | None 
         for path in (spec_dir / "base.tla", spec_dir / "MC.tla", spec_dir / "Trace.tla")
         if _is_file_under(work_dir, path)
     ]
+    if frontier:
+        models = [_link("spec/", spec_dir, work_dir)]
     if models:
         lines.append("")
         lines.append(f"- TLA+ models: {' · '.join(models)}")
+    if frontier:
+        lines.append(f"- Tests of the model's findings: {_link('modeling/', work_dir / 'modeling', work_dir)}")
     validation: list[str] = []
     for label, relative, description in (
         ("Harness guide", "harness/INSTRUMENTATION.md", "Trace collection and execution"),
@@ -332,7 +339,8 @@ def render_target_index(name: str, work_dir: Path, *, pipeline_log: Path | None 
         ("Analysis", "agent.log"),
         ("Model generation", "spec-gen.log"),
         ("Harness", "harness-gen.log"),
-        ("Validation", "spec-validation.log"),
+        ("Modeling" if frontier else "Validation", "spec-validation.log"),
+        ("Second look", "second-look.log"),
         ("Confirmation", "bug-confirmation.log"),
         ("Classification", "bug-classification.log"),
     ):

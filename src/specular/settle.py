@@ -1,4 +1,4 @@
-"""Frontier confirmation. One fresh agent settles several findings from code analysis and proves each answer."""
+"""Frontier confirmation. One agent settles several findings and proves each answer."""
 
 from __future__ import annotations
 
@@ -47,7 +47,7 @@ def groups(candidates: dict[str, dict[str, Any]]) -> list[list[str]]:
 
 def write_group(folder: Path, repo: Path) -> None:
     """Give the agent one command that runs its scripts against the checkout."""
-    folder.mkdir(parents=True)
+    folder.mkdir(parents=True, exist_ok=True)
     (folder / "replay.sh").write_text(
         "#!/bin/sh\n"
         "# Run the named scripts and keep the output beside each one.\n"
@@ -62,7 +62,8 @@ def write_group(folder: Path, repo: Path) -> None:
 
 
 def describe(candidate: dict[str, Any]) -> str:
-    claim = {k: candidate[k] for k in ("title", "summary", "affected_code") if candidate.get(k)}
+    keys = ("title", "summary", "invariant", "counterexample", "affected_code")
+    claim = {k: candidate[k] for k in keys if candidate.get(k)}
     return f"## {candidate['id']}\n\n{json.dumps(claim, ensure_ascii=False)}\n"
 
 
@@ -110,7 +111,8 @@ def _reproduction(fid: str, entry: dict[str, Any], folder: Path, repo: Path, tes
     text = _texts(entry, "method", "trials", "wrong", "normal")
     if text["method"] not in _METHODS:
         raise ValueError(f"method must be one of {', '.join(_METHODS)}")
-    if not re.fullmatch(r"[1-9]\d*/[1-9]\d*", text["trials"]):
+    trials = re.match(r"[1-9]\d*/[1-9]\d*(?!\d)", text["trials"])  # agents like to add a remark
+    if not trials:
         raise ValueError("trials must be triggers over runs, such as 3/5")
     output, _, status = _file(folder, f"{fid}.log").read_text(errors="replace").rpartition("\n[exit ")
     if status.strip() != "0]":
@@ -119,7 +121,7 @@ def _reproduction(fid: str, entry: dict[str, Any], folder: Path, repo: Path, tes
     if not any(a in output and b in output.partition(a)[2] for a, b in ((wrong, normal), (normal, wrong))):
         raise ValueError("wrong and normal must be separate verbatim quotes from the log of the last replay")
     return (
-        f"## Reproduction\n\n| Method | Reproduced |\n|---|---|\n| {text['method']} | {text['trials']} |\n\n"
+        f"## Reproduction\n\n| Method | Reproduced |\n|---|---|\n| {text['method']} | {trials[0]} |\n\n"
         f"[Test]({test}) · [Output]({log})\n\n"
         f"~~~sh\nSPECULAR_TARGET_REPO_DIR={shlex.quote(str(repo))} bash {test}\n~~~\n\n"
         f"Observed output\n\n~~~text\n{wrong}\n~~~\n\nNormal case\n\n~~~text\n{normal}\n~~~"
@@ -138,13 +140,17 @@ def settle(candidate: dict[str, Any], entry: dict[str, Any], folder: Path, repo:
         raise ValueError("title must be one line of at most 160 characters")
     if not re.match(r"NEW\b|PARTIALLY KNOWN \(cite: |KNOWN \(cite: ", text["novelty"]):
         raise ValueError("novelty must be NEW, PARTIALLY KNOWN (cite: ...) or KNOWN (cite: ...)")
-    if (status == "DROPPED") != text["novelty"].startswith("KNOWN "):
+    model = candidate.get("source") == "model-checking"
+    if model and status == "DROPPED":
+        raise ValueError("a defect that the model shows keeps its own answer, name the report under novelty")
+    if not model and (status == "DROPPED") != text["novelty"].startswith("KNOWN "):
         raise ValueError("the answer is `already reported` exactly when novelty is KNOWN")
     sites = entry.get("sites") if status in _DEFECTS else candidate.get("affected_code") or ["not given"]
     if not isinstance(sites, list) or not sites or not all(isinstance(site, str) for site in sites):
         raise ValueError("missing sites")
     header = (
-        f"- **Title**: {text['title']}\n- **Source**: Code Review\n- **Novelty**: {' '.join(text['novelty'].split())}\n"
+        f"- **Title**: {text['title']}\n- **Source**: {'MC' if model else 'Code Review'}\n"
+        f"- **Novelty**: {' '.join(text['novelty'].split())}\n"
         f"- **Status**: {status}\n- **Location**: {', '.join(sites)}"
     )
     test, log = f"repro/test_bug{fid}_settled.sh", f"repro/test_bug{fid}_run.log"
@@ -177,13 +183,13 @@ def settle(candidate: dict[str, Any], entry: dict[str, Any], folder: Path, repo:
         "id": fid,
         "title": text["title"],
         "status": status,
-        "source": "code-review",
+        "source": "model-checking" if model else "code-review",
         "trigger": text["trigger"],
         "cause": text["cause"],
         "consequence": text["impact"],
         "sites": sites,
         "actions": [],
-        "invariants": [],
+        "invariants": [candidate["invariant"]] if candidate.get("invariant") else [],
         "premises": [text["proof"]],
         "dependencies": dependencies,
         "evidence": [f"confirmation/{fid}/investigation.md", *(name for name in files if files[name].strip())],
