@@ -17,6 +17,26 @@ from specular.adapters.utils.run_lock import inherited_run_lock_fds
 from specular.pipelinelib import Pipeline
 
 
+@pytest.mark.parametrize(
+    ("release", "shown"),
+    [
+        ("6.6.87.2-microsoft-standard-WSL2\n", True),
+        ("5.10.16.3-microsoft-standard-WSL2\n", True),
+        ("4.19.128-microsoft-standard\n", True),
+        ("4.4.0-19041-Microsoft\n", False),
+        ("6.8.0-50-generic\n", False),
+    ],
+)
+def test_wsl2_space_note(tmp_path: Path, release: str, shown: bool) -> None:
+    path = tmp_path / "osrelease"
+    path.write_text(release)
+    assert (runtime.wsl2_space_note(path) is not None) is shown
+
+
+def test_wsl2_space_note_without_proc(tmp_path: Path) -> None:
+    assert runtime.wsl2_space_note(tmp_path / "missing") is None
+
+
 def test_custom_claude_command(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
