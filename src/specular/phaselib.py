@@ -122,6 +122,7 @@ AGENT_TERMINATION_GRACE_SECONDS = 2.0
 MAX_DEBATE_ROUNDS = 5
 DEFAULT_POLICY_RETRIES = 40
 DEFAULT_TRANSIENT_RESUMES = 20
+PIPELINES = ("standard", "frontier")
 # A credential-refresh race clears on the next attempt; a dead login does not,
 # so it must fail in bounded time instead of using the full transient budget.
 AUTH_REFRESH_RESUMES = 2
@@ -3877,6 +3878,8 @@ Options:
   --dry-run           Print commands without executing
   --check             Only verify prerequisites exist
   --legacy-confirm    Single-agent confirmation (one agent, all findings) instead of parallel
+  --pipeline=MODE     standard (default), or frontier (experimental, only for frontier LLMs): one agent settles
+                      several code-analysis findings
   --repair-round=N    Internal: confirm only Phase-3 violations from repair round N
   --repair-token=ID   Internal: durable identity of the committed Phase-3 repair result
   --reconfirm-all     Internal, with --repair-round: also confirm again the violations whose verdict the repair did not change
@@ -3908,6 +3911,9 @@ Prerequisites:
     check_fail_msg = "ERROR: Missing prerequisites. Run full pipeline first."
 
     def parse_flag(self, arg: str, extra: dict[str, str | bool]) -> bool:
+        if arg.startswith("--pipeline="):
+            extra["pipeline"] = arg[len("--pipeline=") :]
+            return True
         if arg == "--legacy-confirm":
             extra["legacy"] = True
             return True
@@ -3937,6 +3943,10 @@ Prerequisites:
     def validate_options(self, extra: dict[str, str | bool]) -> str | None:
         if extra.get("legacy") and extra.get("debate"):
             return "Invalid options: --legacy-confirm and --debate cannot be used together"
+        if extra.get("pipeline", "standard") not in PIPELINES:
+            return f"Invalid options: --pipeline must be {' or '.join(PIPELINES)}"
+        if extra.get("legacy") and extra.get("pipeline") == "frontier":
+            return "Invalid options: --legacy-confirm and --pipeline=frontier cannot be used together"
         if extra.get("legacy") and "repair_round" in extra:
             return "Invalid options: --legacy-confirm and --repair-round cannot be used together"
         if extra.get("scenarios_only") and extra.get("after_scenarios"):
@@ -4047,6 +4057,7 @@ Prerequisites:
                 repair_round=repair_round,
                 repair_token=repair_token,
                 reconfirm_all=bool(ws.opts.get("reconfirm_all")),
+                frontier=ws.opts.get("pipeline") == "frontier",
                 scenarios_only=bool(ws.opts.get("scenarios_only")),
                 after_scenarios=bool(ws.opts.get("after_scenarios")),
                 dry_run=dry_run,

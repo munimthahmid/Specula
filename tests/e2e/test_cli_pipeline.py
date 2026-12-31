@@ -473,6 +473,140 @@ class CliE2E(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("Unknown option: --byom", proc.stdout)
 
+    def test_frontier_settles_a_listed_defect(self) -> None:
+        root, work = self.specroot(), self.workdir()
+        artifact = work / "artifact"
+        artifact.mkdir()
+        (artifact / "report.py").write_text("def count(resume):\n    total = 1\n    return total + int(resume)\n")
+        adapter = root / "scripts/launch/adapters/fake.sh"
+        adapter.write_text(r"""#!/bin/sh
+set -eu
+for arg do case "$arg" in
+    --prompt-file=*) prompt=${arg#*=} ;;
+    --log=*) log=${arg#*=} ;;
+    --resume-state=*) state=${arg#*=} ;;
+esac; done
+answer="${log%.log}.last-message.txt"
+cd "$SPECULAR_WORK_DIR"
+echo "$SPECULAR_PHASE" >> phases
+case "$SPECULAR_PHASE" in
+  code_analysis)
+    echo '# Brief' > modeling-brief.md
+    echo 'Observed a duplicate item.' > analysis-report.md
+    echo '{"defects":[{"id":"D-1","trigger":"resume","location":["report.py:3"],"wrong_behavior":"double count"}]}' > defect-ledger.json
+    ;;
+  bug_confirmation_turn)
+    case "$log" in
+      */.consolidate.log)
+        grep -q D-1 defect-ledger.json
+        echo '{"findings":[{"id":"CR-D-1","source":"code-review","title":"Duplicate item"}]}' > spec/candidates.json
+        ;;
+      */.groups/1/settle.log)
+        # The replay must use the agent's checkout even with a stale environment.
+        cat > "$(dirname "$log")/CR-D-1.sh" <<'TEST'
+cd "$SPECULAR_TARGET_REPO_DIR" || exit 3
+python3 -B -c 'from report import count; print(f"single={count(0)} resumed={count(1)}"); exit(count(1) != 2)'
+TEST
+        SPECULAR_TARGET_REPO_DIR="$PWD/missing" sh "$(dirname "$log")/replay.sh" CR-D-1
+        cat > "$answer" <<'ANSWER'
+{"bugs":[{"id":"CR-D-1","answer":"real","title":"Resume duplicates an item","proof":"Every caller of count gets one item too many",
+"novelty":"NEW","search":"No local reports","impact":"Wrong total","trigger":"Resume the count","cause":"Resume adds one",
+"expected":"One item","fix":"Leave total unchanged","sites":["report.py:1-3"],"method":"Public API","trials":"1/1",
+"wrong":"resumed=2","normal":"single=1"}]}
+ANSWER
+        ;;
+      *) exit 98 ;;
+    esac
+    ;;
+  *) exit 97 ;;
+esac
+""")
+        adapter.chmod(0o755)
+        proc = self.run_cli(
+            root,
+            [
+                "run",
+                "--agent=fake",
+                "--pipeline=frontier",
+                "--confirm-first=only",
+                "--skip-classification",
+                f"--artifact={artifact}",
+                "footest|owner/repo|Python|reference",
+            ],
+            cwd=work,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        target = self.sole_run_dir(root) / "footest/.specular-output"
+        self.assertEqual(
+            (target / "phases").read_text().split(),
+            ["code_analysis", "bug_confirmation_turn", "bug_confirmation_turn"],
+        )
+        self.assertIn("double count", (target / "defect-ledger.json").read_text())
+        self.assertEqual((target / "repro/test_bugCR-D-1_run.log").read_text(), "single=1 resumed=2\n\n[exit 0]\n")
+        self.assertIn("| 1 | CR-D-1 | REPRODUCED | yes |", (target / ".confirmed-bugs.md").read_text())
+        report = (target / "confirmed-bugs.md").read_text()
+        self.assertIn("Resume duplicates an item", report)
+        self.assertIn("resumed=2", report)
+        self.assertIn("test_bugCR-D-1_settled.sh", report)
+        issue = json.loads((target / "confirmation/CR-D-1/issue.json").read_text())
+        self.assertEqual(issue["dependencies"][0]["end"], "    return total + int(resume)")
+
+    def test_an_interrupted_frontier_run_stops_its_agent_and_can_be_resumed(self) -> None:
+        root, work = self.specroot(), self.workdir()
+        artifact = work / "artifact"
+        artifact.mkdir()
+        (artifact / "report.py").write_text("total = 1\n")
+        adapter = root / "scripts/launch/adapters/fake.sh"
+        adapter.write_text(r"""#!/bin/sh
+set -eu
+for arg do case "$arg" in --log=*) log=${arg#*=} ;; esac; done
+cd "$SPECULAR_WORK_DIR"
+case "$log" in
+  */agent.log)
+    echo '# Brief' > modeling-brief.md
+    echo 'Observed a duplicate item.' > analysis-report.md
+    echo '{"defects":[{"id":"D-1","trigger":"resume","location":["report.py:1"],"wrong_behavior":"double count"}]}' > defect-ledger.json
+    ;;
+  */.consolidate.log)
+    echo '{"findings":[{"id":"CR-D-1","source":"code-review","title":"Duplicate item"}]}' > spec/candidates.json
+    ;;
+  */.groups/1/settle.log)
+    echo $$ > settling.tmp && mv settling.tmp settling
+    exec sleep 60
+    ;;
+  */.groups/2/settle.log)
+    echo '{"session_id":"s","total_cost_usd":3,"usage":{"input_tokens":1,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":1},"model_usage":{}}' > "${log%.log}.usage.json"
+    echo '{"bugs":[{"id":"CR-D-1","answer":"false alarm","title":"No duplicate","proof":"Documented","novelty":"NEW","search":"None","reason":"Documented (report.py:1)"}]}' > "${log%.log}.last-message.txt"
+    ;;
+  *) exit 97 ;;
+esac
+""")
+        adapter.chmod(0o755)
+        options = ["--agent=fake", "--pipeline=frontier", "--confirm-first=only", "--skip-classification"]
+        env = {k: v for k, v in os.environ.items() if k not in _VOLATILE} | {"HOME": str(work)}
+        cli = [sys.executable, str(root / "src/specular/cli.py"), "run", *options, f"--artifact={artifact}"]
+        with (work / "output").open("w") as output:
+            run = subprocess.Popen(
+                [*cli, "footest|owner/repo|Python|reference"], cwd=work, env=env, stdout=output, stderr=output
+            )
+        self.addCleanup(run.kill)
+        deadline = time.monotonic() + 30
+        while not (started := list(root.glob("runs/*/footest/.specular-output/settling"))):
+            self.assertLess(time.monotonic(), deadline, (work / "output").read_text())
+            time.sleep(0.05)
+        run.terminate()
+        self.assertEqual(run.wait(timeout=20), 128 + signal.SIGTERM)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(int(started[0].read_text()), 0)
+
+        run_id = self.sole_run_dir(root).name
+        resumed = self.run_cli(root, ["run", f"--run-id={run_id}", "--skip-classification"], cwd=work)
+        self.assertEqual(resumed.returncode, 0, resumed.stdout + resumed.stderr)
+        target = started[0].parent
+        self.assertIn("| 1 | CR-D-1 | FALSE POSITIVE |", (target / ".confirmed-bugs.md").read_text())
+        # The summary includes what the grouped confirmation cost.
+        self.assertRegex((target / "summary.md").read_text(), r"\| Phase 4a \|.*\$3\.00 \|")
+
     def test_byom_fake_adapter_completes_phase2_through_final_report(self) -> None:
         root = self.specroot()
         work = self.workdir()

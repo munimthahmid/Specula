@@ -1840,6 +1840,22 @@ class TestIncrementalUsage(ResourceSummaryCase):
         self.assertAlmostEqual(cast(float, phase["cost_usd"]), 1.1)
         self.assertFalse(phase["usage_incomplete"])
 
+    def test_groups_of_findings_are_counted_and_a_correction_continues_its_session(self) -> None:
+        tracker = self.tracker()
+        tracker.initialize(resume=False)
+        turns = (("1/settle", "one", 1000, 1.0), ("1/settle-fix", "one", 1100, 1.1), ("2/settle", "two", 500, 0.5))
+        for number, (turn, session, tokens, cost) in enumerate(turns, start=1):
+            invocation_id = f"{number}" * 32
+            usage = f"confirmation/.groups/{turn}.usage.json"
+            (self.work_dir / usage).parent.mkdir(parents=True, exist_ok=True)
+            self.record("phase4a", invocation_id, usage, seconds=2.0, tokens=tokens, cost=cost, session=session)
+            tracker.capture_invocation("phase4a", ["demo"], invocation_id)
+
+        phase = self.phase_state(self.state(self.work_dir), "phase4a")
+        self.assertEqual(phase["total_tokens"], 1600)
+        self.assertAlmostEqual(cast(float, phase["cost_usd"]), 1.6)
+        self.assertFalse(phase["usage_incomplete"])
+
     def incremental_run(self) -> ResourceSummaryTracker:
         tracker = self.tracker()
         tracker.initialize(resume=False)
