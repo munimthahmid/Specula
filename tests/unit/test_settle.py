@@ -200,6 +200,16 @@ def test_other_modes_keep_one_investigation_per_finding(cfg: C.ConfirmConfig, se
     assert not C._settled_in_groups(cfg, finding)
 
 
+def test_a_defect_in_a_file_that_is_not_utf8_depends_on_the_whole_file(cfg: C.ConfirmConfig) -> None:
+    source = Path(cfg.repo_dir) / "report.py"
+    source.write_bytes("# Jos\xe9\n".encode("latin-1") + source.read_bytes())
+    replies = [answer("CR-D-1", "harmless today", sites=["report.py:4"]), answer("CR-D-3", "false alarm")]
+    assert confirm(cfg, Agent(replies, script="")) == 0
+    work = cfg.ws.work_dir("T")
+    record = persistent_findings.validate_issue_proposal(work, work / "confirmation/CR-D-1/issue.json")
+    assert [set(dep) for dep in record["dependencies"]] == [{"root", "path", "sha256"}]
+
+
 def test_a_claim_without_a_location_can_still_be_a_false_alarm(tmp_path: Path) -> None:
     result = settle.settle({"id": "CR-D-1"}, answer("CR-D-1", "false alarm"), tmp_path, tmp_path)
     assert result.status == "FALSE POSITIVE" and result.record is None

@@ -4115,6 +4115,9 @@ def _settle_in_groups(cfg: ConfirmConfig, findings: list[Finding]) -> None:
         for f in findings
         if _settled_in_groups(cfg, f) and _reused_outcome(cfg, f) is None and _load_verdict(f, cfg) is None
     }
+    # Groups that an earlier attempt left unfinished start over with what is still open.
+    conversations = ("confirm", cfg.name, "group")
+    resumelib.complete_prefix(conversations)
     if not pending:
         return
     shared = cfg.acquire_shared_worktree() if cfg.worktree else None
@@ -4152,6 +4155,10 @@ def _settle_in_groups(cfg: ConfirmConfig, findings: list[Finding]) -> None:
                 policy_retries=0 if resume_from else cfg.policy_retries,
                 transient_resumes=cfg.transient_resumes,
                 silence_timeout=cfg.silence_timeout,
+                resume_logical=(*conversations, str(number), name),
+                resume_phase=PHASE_KEY,
+                resume_target=cfg.name,
+                resume_kind="finding-group",
                 resume_from=resume_from,
             )
             if rc == quota.RATE_LIMIT_RC:
@@ -4196,9 +4203,12 @@ def _settle_in_groups(cfg: ConfirmConfig, findings: list[Finding]) -> None:
             errors = dict.fromkeys(ids, str(exc))
         for fid, error in errors.items():
             pending[fid].unsettled = error
+        if not errors:
+            resumelib.complete_prefix((*conversations, str(number)))
 
     split = settle.groups({fid: f.data for fid, f in pending.items()})
-    with ThreadPoolExecutor(max_workers=min(cfg.max_parallel, len(split))) as pool:
+    workers = min(cfg.max_parallel, len(split))
+    with ThreadPoolExecutor(max_workers=workers) as pool, cancel_policy_tlc_waits_on_interrupt():
         for future in [pool.submit(run, number, ids) for number, ids in enumerate(split, earlier + 1)]:
             future.result()
 

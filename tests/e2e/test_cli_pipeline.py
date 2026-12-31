@@ -551,6 +551,62 @@ esac
         issue = json.loads((target / "confirmation/CR-D-1/issue.json").read_text())
         self.assertEqual(issue["dependencies"][0]["end"], "    return total + int(resume)")
 
+    def test_an_interrupted_frontier_run_stops_its_agent_and_can_be_resumed(self) -> None:
+        root, work = self.specroot(), self.workdir()
+        artifact = work / "artifact"
+        artifact.mkdir()
+        (artifact / "report.py").write_text("total = 1\n")
+        adapter = root / "scripts/launch/adapters/fake.sh"
+        adapter.write_text(r"""#!/bin/sh
+set -eu
+for arg do case "$arg" in --log=*) log=${arg#*=} ;; esac; done
+cd "$SPECULAR_WORK_DIR"
+case "$log" in
+  */agent.log)
+    echo '# Brief' > modeling-brief.md
+    echo 'Observed a duplicate item.' > analysis-report.md
+    echo '{"defects":[{"id":"D-1","trigger":"resume","location":["report.py:1"],"wrong_behavior":"double count"}]}' > defect-ledger.json
+    ;;
+  */.consolidate.log)
+    echo '{"findings":[{"id":"CR-D-1","source":"code-review","title":"Duplicate item"}]}' > spec/candidates.json
+    ;;
+  */.groups/1/settle.log)
+    echo $$ > settling.tmp && mv settling.tmp settling
+    exec sleep 60
+    ;;
+  */.groups/2/settle.log)
+    echo '{"session_id":"s","total_cost_usd":3,"usage":{"input_tokens":1,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":1},"model_usage":{}}' > "${log%.log}.usage.json"
+    echo '{"bugs":[{"id":"CR-D-1","answer":"false alarm","title":"No duplicate","proof":"Documented","novelty":"NEW","search":"None","reason":"Documented (report.py:1)"}]}' > "${log%.log}.last-message.txt"
+    ;;
+  *) exit 97 ;;
+esac
+""")
+        adapter.chmod(0o755)
+        options = ["--agent=fake", "--pipeline=frontier", "--confirm-first=only", "--skip-classification"]
+        env = {k: v for k, v in os.environ.items() if k not in _VOLATILE} | {"HOME": str(work)}
+        cli = [sys.executable, str(root / "src/specular/cli.py"), "run", *options, f"--artifact={artifact}"]
+        with (work / "output").open("w") as output:
+            run = subprocess.Popen(
+                [*cli, "footest|owner/repo|Python|reference"], cwd=work, env=env, stdout=output, stderr=output
+            )
+        self.addCleanup(run.kill)
+        deadline = time.monotonic() + 30
+        while not (started := list(root.glob("runs/*/footest/.specular-output/settling"))):
+            self.assertLess(time.monotonic(), deadline, (work / "output").read_text())
+            time.sleep(0.05)
+        run.terminate()
+        self.assertEqual(run.wait(timeout=20), 128 + signal.SIGTERM)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(int(started[0].read_text()), 0)
+
+        run_id = self.sole_run_dir(root).name
+        resumed = self.run_cli(root, ["run", f"--run-id={run_id}", "--skip-classification"], cwd=work)
+        self.assertEqual(resumed.returncode, 0, resumed.stdout + resumed.stderr)
+        target = started[0].parent
+        self.assertIn("| 1 | CR-D-1 | FALSE POSITIVE |", (target / ".confirmed-bugs.md").read_text())
+        # The summary includes what the grouped confirmation cost.
+        self.assertRegex((target / "summary.md").read_text(), r"\| Phase 4a \|.*\$3\.00 \|")
+
     def test_byom_fake_adapter_completes_phase2_through_final_report(self) -> None:
         root = self.specroot()
         work = self.workdir()

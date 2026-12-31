@@ -85,14 +85,15 @@ def _dependencies(repo: Path, sites: list[str]) -> list[dict[str, str]]:
         match = _SITE.fullmatch(site)
         if not match:
             raise ValueError(f"expected file:line or file:start-end in sites, got {site}")
-        lines = _file(repo, match[1]).read_text().splitlines()
+        text = _file(repo, match[1]).read_text(errors="replace")
+        lines = text.splitlines()
         first, last = int(match[2]), int(match[3] or match[2])
         if not 1 <= first <= last <= len(lines):
             raise ValueError(f"no such lines: {site}")
         dep = {"root": "source", "path": match[1]}
         start, end = lines[first - 1], lines[last - 1]
-        # Prefer conservative file invalidation to an ambiguous literal selector.
-        if start.strip() and end.strip() and lines.count(start) == lines.count(end) == 1:
+        # Prefer conservative file invalidation to an ambiguous literal selector or one in a file that is not UTF-8.
+        if "\ufffd" not in text and start.strip() and end.strip() and lines.count(start) == lines.count(end) == 1:
             dep.update(start=start, end=end)
         if dep not in selectors:
             selectors.append(dep)

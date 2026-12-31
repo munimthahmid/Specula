@@ -86,6 +86,8 @@ MAIN_PHASE = PhaseDefinition("main", "Main session (Phases 1-3)", ("main.usage.j
 PHASE_BY_KEY[MAIN_PHASE.key] = MAIN_PHASE
 
 _TURN_USAGE_RE = re.compile(r"^turn[0-9]{2}_(?:A|B|A-repair|A-issue|A-verdict|B-verdict)\.usage\.json$")
+# One agent settled several findings (--pipeline=frontier).
+_GROUP_USAGE_RE = re.compile(r"^confirmation/\.groups/[0-9]+/settle(?:-fix)?\.usage\.json$")
 CLASSIFICATION_SKIPPED_LIMIT = "Final findings reporting was skipped."
 # Run-coverage lines for skipped stages, keyed by pipeline stage: the text and
 # the resource phases whose recorded work shows the stage ran anyway.
@@ -847,7 +849,7 @@ class ResourceSummaryTracker:
         logical_relative = _canonical_usage_path(phase, relative)
         assert logical_relative is not None
         # Corrections continue their worker's native session and running total.
-        logical_relative = re.sub(r"-(?:issue|verdict)\.usage\.json$", ".usage.json", logical_relative)
+        logical_relative = re.sub(r"-(?:issue|verdict|fix)\.usage\.json$", ".usage.json", logical_relative)
         identity_seed = f"{phase}\0{logical_relative}\0{record.agent}\0{record.session_id}"
         identity = hashlib.sha256(identity_seed.encode("utf-8", errors="replace")).hexdigest()
         previous = state.sessions.get(identity, SessionState())
@@ -1946,6 +1948,8 @@ def _usage_attempt(relative: str) -> int:
 
 def _allowed_canonical_usage_path(phase: str, relative: str) -> bool:
     if relative in PHASE_BY_KEY[phase].static_sources:
+        return True
+    if phase == "phase4a" and _GROUP_USAGE_RE.fullmatch(relative) is not None:
         return True
     parts = PurePosixPath(relative).parts
     return (
