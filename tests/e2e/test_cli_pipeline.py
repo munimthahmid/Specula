@@ -527,7 +527,7 @@ esac
             [
                 "run",
                 "--agent=fake",
-                "--workflow=frontier",
+                "--pipeline=frontier",
                 "--confirm-first=only",
                 "--skip-classification",
                 f"--artifact={artifact}",

@@ -320,13 +320,13 @@ The early results are kept in `confirm-first/` in the target's output.
 
 ## Frontier LLMs
 
-The default workflow, `standard`, guides the agent closely so that it also works with weaker LLMs. A frontier LLM needs less guidance. `--workflow=frontier` (experimental) gives it fewer, larger steps, which costs less.
+The default pipeline, `standard`, guides the agent closely so that it also works with weaker LLMs. A frontier LLM needs less guidance. `--pipeline=frontier` (experimental) gives it fewer, larger steps, which costs less.
 
 > [!IMPORTANT]
-> Use `--workflow=frontier` only if every phase runs on a frontier LLM, such as Claude Opus 5.6 or GPT-6.3 Astra. Keep `standard` for every other LLM. Specular does not check which LLM you use, and a weaker one can reject real bugs or confirm false alarms.
+> Use `--pipeline=frontier` only if every phase runs on a frontier LLM, such as Claude Opus 5.6 or GPT-6.3 Astra. Keep `standard` for every other LLM. Specular does not check which LLM you use, and a weaker one can reject real bugs or confirm false alarms.
 
 ```bash
-specular run --workflow=frontier --model=claude-opus-5-6 --artifact=/path/to/source "name|owner/repository|language|reference"
+specular run --pipeline=frontier --model=claude-opus-5-6 --artifact=/path/to/source "name|owner/repository|language|reference"
 ```
 
 It currently changes how the defects that code analysis lists are confirmed:
@@ -335,9 +335,9 @@ It currently changes how the defects that code analysis lists are confirmed:
 - **Clear answers.** Each defect is real, a false alarm, already reported, harmless today, or can't be shown on this machine. The agent proves every real bug with a test.
 - **Medium effort.** This step uses `medium` unless you set `--effort`, `SPECULAR_EFFORT` or the agent's own effort variable. The other steps keep their effort.
 
-Scenarios and model-checking findings still get one agent each. So far we have measured this workflow with Claude Opus 5.6.
+Scenarios and model-checking findings still get one agent each. So far we have measured this pipeline with Claude Opus 5.6.
 
-`--workflow=frontier` cannot be combined with `--agent-config`, `--legacy-confirm` or incremental CI. It does not change confirmation with `--confirm-debate` or in repair rounds.
+`--pipeline=frontier` cannot be combined with `--agent-config`, `--legacy-confirm` or incremental CI. It does not change confirmation with `--confirm-debate` or in repair rounds.
 
 ## Hybrid agent configuration
 
@@ -676,7 +676,7 @@ specular run [options] "name|owner/repository|language|reference"
 | `--phase-time-limit=PHASE=MIN,...` | Stop the run when a phase has run for `MIN` minutes, for example `harness=120,validate=600`; phases left out have no limit. The time starts again each time the phase starts, such as for each repair round. It includes model checking and rate-limit waits during the phase, and all targets of the run share it. Phase names are those of the [hybrid agent configuration](#hybrid-agent-configuration), plus `incremental` for incremental CI; `validate` does not cover `repair`. With `--run-id`, a new value replaces all earlier limits |
 | `--enable-reviews` | Enable reviews between steps |
 | `--legacy-confirm` | Use one confirmation agent instead of per-finding agents |
-| `--workflow=MODE` | `standard` (default), or `frontier` (experimental) for fewer, cheaper steps. Use `frontier` only with [frontier LLMs](#frontier-llms) such as Claude Opus 5.6 or GPT-6.3 Astra |
+| `--pipeline=MODE` | `standard` (default), or `frontier` (experimental) for fewer, cheaper steps. Use `frontier` only with [frontier LLMs](#frontier-llms) such as Claude Opus 5.6 or GPT-6.3 Astra |
 | `--confirm-first=MODE` | Confirm the code-analysis bug candidates before modeling; see [Confirm bugs during code analysis](#confirm-bugs-during-code-analysis) |
 | `--confirm-debate` | Add the adversarial confirmation debate in parallel Phase 4 mode |
 | `--orchestration=MODE` | `phased` (default) runs one agent session per step; `single-session` (experimental) runs analysis through validation in one agent session per target and rejects options it does not support |
