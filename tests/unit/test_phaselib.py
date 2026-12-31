@@ -88,12 +88,22 @@ def _running_tlc_task(case: unittest.TestCase, work: Path, owner: Path) -> tuple
     return job, finish
 
 
+_REAL_POPEN = subprocess.Popen
+
+
 def _completed_turn(run: Callable[..., Any]) -> Callable[..., Any]:
     """Stand-in for the Popen of run_agent_blocking: the turn is ``run``, which returns its result."""
 
     class _Turn:
         def __init__(self, cmd: list[str], **kwargs: Any) -> None:
             self.returncode = run(cmd, **kwargs).returncode
+            # A real finished process, so the turn's group cleanup checks a pid of its own.
+            with _REAL_POPEN(["true"], start_new_session=True) as leader:
+                pass
+            self.pid = leader.pid
+
+        def poll(self) -> int:
+            return int(self.returncode)
 
         def __enter__(self) -> _Turn:
             return self
@@ -104,7 +114,13 @@ def _completed_turn(run: Callable[..., Any]) -> Callable[..., Any]:
         def wait(self, timeout: float | None = None) -> int:
             return int(self.returncode)
 
-    return _Turn
+    def popen(cmd: list[str], **kwargs: Any) -> Any:
+        # Only the turn is replaced; the ps that looks for its leftovers on macOS runs.
+        if tlc_tasks.TURN_ID_ENV in (kwargs.get("env") or {}):
+            return _Turn(cmd, **kwargs)
+        return _REAL_POPEN(cmd, **kwargs)
+
+    return popen
 
 
 def _silent_adapter_body(sleeper: Path, success: str) -> str:
@@ -4253,9 +4269,162 @@ class TestRunAgentBlocking(PhaseCase):
             )
         self.assertEqual(rc, 0)
         self.assertEqual(count.read_text(), "xx")
-        # The quiet child shares the phase's process group, so only a tree kill reaches it.
         self.assertFalse(_is_running(int(sleeper.read_text())))
         self.assertEqual((captures / "prompt-2.md").read_text(), phaselib._STALL_SESSION_RESUME_PROMPT)
+
+    def test_blocking_turn_stops_children_it_leaves_behind(self) -> None:
+        for name, launch, setup in (
+            ("background", "sh", ""),
+            ("nohup", "nohup sh", ""),
+            ("ignores SIGTERM", "sh", "trap '' TERM\n"),
+        ):
+            with self.subTest(child=name):
+                root = self.tmp()
+                late = root / "late"
+                child = root / "child.sh"
+                child.write_text(f"{setup}sleep 3\necho late > {late}\n")
+                adapter = root / "adapter.sh"
+                adapter.write_text(f"#!/bin/sh\n{launch} {child} > /dev/null 2>&1 &\necho $! > {root / 'child.pid'}\n")
+                adapter.chmod(0o755)
+
+                rc, _ = phaselib.run_agent_blocking(
+                    adapter,
+                    "prompt",
+                    root / "turn.prompt.md",
+                    root / "turn.log",
+                    phase_key="bug_confirmation",
+                    work_dir=self.work_dir(),
+                    claude_alias="profile",
+                )
+
+                self.assertEqual(rc, 0)
+                self.assertFalse(_is_running(int((root / "child.pid").read_text())))
+                time.sleep(3.5)
+                self.assertFalse(late.exists())
+
+    def test_blocking_turn_stops_processes_it_left_in_another_session(self) -> None:
+        probe = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            env={**os.environ, tlc_tasks.TURN_ID_ENV: "probe"},
+        )
+        self.addCleanup(probe.wait)
+        self.addCleanup(probe.kill)
+        time.sleep(0.5)
+        if probe.pid not in phaselib._turn_processes("probe"):
+            self.skipTest("this system does not show the environment of other processes")
+        for name, setup in (("plain", ""), ("ignores SIGTERM", "signal.signal(signal.SIGTERM, signal.SIG_IGN); ")):
+            with self.subTest(child=name):
+                case = self.tmp()
+                late = case / "late"
+                child = f"import signal, time; {setup}time.sleep(3); open({str(late)!r}, 'w').write('late')"
+                spawn = (
+                    "import subprocess, sys; "
+                    f"p = subprocess.Popen([sys.executable, '-c', {child!r}], start_new_session=True); "
+                    f"open({str(case / 'child.pid')!r}, 'w').write(str(p.pid))"
+                )
+                adapter = case / "adapter.sh"
+                adapter.write_text(f"#!/bin/sh\n{shlex.quote(sys.executable)} -c {shlex.quote(spawn)}\n")
+                adapter.chmod(0o755)
+
+                rc, _ = phaselib.run_agent_blocking(
+                    adapter,
+                    "prompt",
+                    case / "turn.prompt.md",
+                    case / "turn.log",
+                    phase_key="bug_confirmation",
+                    work_dir=self.work_dir(),
+                    claude_alias="profile",
+                )
+
+                self.assertEqual(rc, 0)
+                self.assertFalse(_is_running(int((case / "child.pid").read_text())))
+                time.sleep(3.5)
+                self.assertFalse(late.exists())
+
+    def test_interrupted_turn_lets_its_adapter_stop_its_cli(self) -> None:
+        # Like agy's, this CLI runs in its own session and only its adapter stops it.
+        root = self.tmp()
+        cli_pid = root / "cli.pid"
+        adapter = root / "adapter.py"
+        adapter.write_text(
+            f"#!{sys.executable}\n"
+            "import os, signal, subprocess, sys\n"
+            f"env = {{k: v for k, v in os.environ.items() if k != {tlc_tasks.TURN_ID_ENV!r}}}\n"
+            "cli = subprocess.Popen(['sleep', '60'], start_new_session=True, env=env)\n"
+            "def stop(*_):\n"
+            "    cli.terminate()\n"
+            "    cli.wait()\n"
+            "    sys.exit(143)\n"
+            "signal.signal(signal.SIGTERM, stop)\n"
+            f"open({str(cli_pid)!r}, 'w').write(str(cli.pid))\n"
+            "cli.wait()\n"
+        )
+        adapter.chmod(0o755)
+
+        def interrupt(log_file: Path, work_dir: Path, since: float, silence_timeout: int) -> tuple[bool, float]:
+            if cli_pid.exists():
+                raise KeyboardInterrupt
+            return False, since
+
+        with (
+            mock.patch.object(phaselib, "_silence_expired", side_effect=interrupt),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            phaselib.run_agent_blocking(
+                adapter,
+                "prompt",
+                root / "turn.prompt.md",
+                root / "turn.log",
+                phase_key="bug_confirmation",
+                work_dir=self.work_dir(),
+                claude_alias="profile",
+            )
+
+        pid = int(cli_pid.read_text())
+        running = _is_running(pid)
+        if running:
+            os.kill(pid, signal.SIGKILL)
+        self.assertFalse(running)
+
+    def test_interrupt_stops_worker_turns_and_starts_no_new_one(self) -> None:
+        root = self.tmp()
+        adapter = root / "adapter.sh"
+        adapter.write_text(
+            f"#!/bin/sh\nprintf x >> {root / 'count'}\nsleep 60 &\necho $! > {root / 'child.pid'}\nwait\n"
+        )
+        adapter.chmod(0o755)
+        self.addCleanup(phaselib._POLICY_TLC_WAIT_CANCEL.clear)
+
+        def turn(name: str) -> tuple[int, str]:
+            return phaselib.run_agent_blocking(
+                adapter,
+                "prompt",
+                root / f"{name}.prompt.md",
+                root / f"{name}.log",
+                phase_key="bug_confirmation",
+                work_dir=self.work_dir(),
+                claude_alias="profile",
+            )
+
+        started = time.monotonic()
+        with (
+            self.assertRaises(KeyboardInterrupt),
+            ThreadPoolExecutor(max_workers=1) as pool,
+            phaselib.cancel_policy_tlc_waits_on_interrupt(),
+        ):
+            running = pool.submit(turn, "running")
+            deadline = time.monotonic() + 10
+            while not (root / "child.pid").exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            raise KeyboardInterrupt
+
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertNotEqual(running.result()[0], 0)
+        self.assertFalse(_is_running(int((root / "child.pid").read_text())))
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            late = pool.submit(turn, "late")
+        self.assertIsInstance(late.exception(), phaselib.PolicyTlcWaitCancelled)
+        self.assertEqual((root / "count").read_text(), "x")
 
     def test_quiet_blocking_turn_runs_on_while_its_tlc_task_runs_or_the_timeout_is_off(self) -> None:
         self.patch_attr(phaselib, "SILENCE_MINUTE_SECONDS", 0.2)

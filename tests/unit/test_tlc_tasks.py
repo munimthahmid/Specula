@@ -607,6 +607,20 @@ async def test_any_all_and_parallel_jobs_have_distinct_evidence(
 
 
 @pytest.mark.asyncio
+async def test_task_does_not_carry_the_turn_id(
+    runtime: wrappers.RunModelCheckTests, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen = runtime.work / "java.env"
+    (runtime.bin / "java").write_text(f"#!/bin/sh\nenv > {seen}\n")
+    monkeypatch.setenv(tasks.TURN_ID_ENV, "turn")
+    started = await tasks.start_tlc(**start_args(runtime))
+    result = await tasks.wait_tlc([started["task_id"]], timeout_seconds=10)
+    assert result["tasks"][0]["status"] == "exited"
+    assert "SPECULAR_WORK_DIR=" in seen.read_text()
+    assert f"{tasks.TURN_ID_ENV}=" not in seen.read_text()
+
+
+@pytest.mark.asyncio
 async def test_admission_failure_surfaces_launcher_evidence(runtime: wrappers.RunModelCheckTests) -> None:
     args = start_args(runtime)
     args["options"] = ["-m", "4G", "-M", "4G", "-w", "1", "-t", "1"]

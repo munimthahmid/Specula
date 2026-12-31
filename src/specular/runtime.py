@@ -34,6 +34,7 @@ RUNTIME_VERSION = 1
 CFA_CHECK_VERSION = 2  # Version 1 only tested formatting, not variable assignment validation.
 ERRORS = (OSError, ValueError, subprocess.SubprocessError)
 ROOT = Path(__file__).resolve().parents[2]
+KERNEL_RELEASE = Path("/proc/sys/kernel/osrelease")
 
 
 @contextlib.contextmanager
@@ -404,6 +405,20 @@ def prerequisites(required: frozenset[str]) -> None:
         raise ValueError("Java is missing. Install JDK 21 or later and try again.")
 
 
+def wsl2_space_note(release: Path = KERNEL_RELEASE) -> str | None:
+    """Warn that the Windows drive can fill up before the WSL2 virtual disk."""
+    try:
+        kernel = release.read_text().lower()
+    except OSError:
+        return None
+    if "wsl2" not in kernel and "microsoft-standard" not in kernel:
+        return None
+    return (
+        "  WSL2: If the tools are on the Linux virtual disk, the Windows drive that stores it "
+        "can fill up first. Check that drive in Windows too."
+    )
+
+
 def show_issues(issues: dict[str, str]) -> None:
     for name, problem in issues.items():
         print(f"  {name}: {problem}", file=sys.stderr)
@@ -427,6 +442,8 @@ def setup(action: str, project: Path) -> int:
                     if "links" not in issues:
                         print(f"  {name}: ready")
                 print(f"Available space: {shutil.disk_usage(runtime.path).free // (1024 * 1024)} MiB")
+                if note := wsl2_space_note():
+                    print(note)
                 broken = diagnose(runtime.root, project)
                 if issues:
                     show_issues(issues)

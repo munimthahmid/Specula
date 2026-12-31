@@ -339,6 +339,9 @@ def _policy_stop_note(ladder: Ladder) -> str:
 POLICY_TLC_WAIT_SECONDS: float = tlc_tasks.MAX_WAIT_SECONDS
 # Worker threads never see the main thread's Ctrl-C; this ends their waits instead.
 _POLICY_TLC_WAIT_CANCEL = threading.Event()
+# Blocking turns run in their own sessions, so an interrupt stops them explicitly.
+_BLOCKING_TURNS: set[subprocess.Popen[bytes]] = set()
+_BLOCKING_TURNS_LOCK = threading.Lock()
 
 
 class PolicyTlcWaitCancelled(BaseException):
@@ -347,7 +350,7 @@ class PolicyTlcWaitCancelled(BaseException):
 
 @contextlib.contextmanager
 def cancel_policy_tlc_waits_on_interrupt() -> Iterator[None]:
-    """End worker threads' policy TLC waits when the code joining them is interrupted.
+    """End worker threads' policy TLC waits and agent turns when the code joining them is interrupted.
 
     Enter it inside a thread pool's ``with`` so it runs before the pool joins.
     """
@@ -356,6 +359,9 @@ def cancel_policy_tlc_waits_on_interrupt() -> Iterator[None]:
         yield
     except (KeyboardInterrupt, SystemExit):
         _POLICY_TLC_WAIT_CANCEL.set()
+        with _BLOCKING_TURNS_LOCK:
+            running = list(_BLOCKING_TURNS)
+        Phase._terminate_processes(running, announce=False)
         raise
 
 
@@ -432,28 +438,19 @@ def _wait_blocking_turn(
     proc: subprocess.Popen[bytes], name: str, log_file: Path, work_dir: Path, since: float, silence_timeout: int
 ) -> int:
     """Wait for a blocking turn's exit status; 81 when the silence timeout stopped it."""
-    try:
-        while True:
-            with contextlib.suppress(subprocess.TimeoutExpired):
-                return proc.wait(timeout=1.0)
-            silenced, since = _silence_expired(log_file, work_dir, since, silence_timeout)
-            if silenced:
-                # Exit 81 resumes the session like an adapter watchdog's stall.
-                print(f"[{_ts()}] {name}: {_silence_note(silence_timeout)}", flush=True)
-                _terminate_process_tree(proc)
-                return STALL_TIMEOUT_RC
-    except BaseException:
-        proc.kill()  # as subprocess.run did: an interrupted wait never leaves the adapter behind
-        raise
+    while True:
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            return proc.wait(timeout=1.0)
+        silenced, since = _silence_expired(log_file, work_dir, since, silence_timeout)
+        if silenced:
+            # Exit 81 resumes the session like an adapter watchdog's stall.
+            print(f"[{_ts()}] {name}: {_silence_note(silence_timeout)}", flush=True)
+            _terminate_process_tree(proc)
+            return STALL_TIMEOUT_RC
 
 
 def _terminate_process_tree(proc: subprocess.Popen[bytes]) -> None:
-    """Stop a child of this process together with all its descendants.
-
-    A blocking turn shares the phase's process group, so signals sent to the
-    phase also reach it; it cannot be stopped alone with killpg the way a
-    background agent is (see Phase._terminate_processes).
-    """
+    """Stop a child of this process together with all its descendants."""
     parents = stop_gate._ps_ppid_map()
     pids = [proc.pid]
     for pid in pids:
@@ -468,6 +465,74 @@ def _terminate_process_tree(proc: subprocess.Popen[bytes]) -> None:
         with contextlib.suppress(ProcessLookupError, PermissionError):
             os.kill(pid, signal.SIGKILL)
     proc.wait()
+
+
+def _turn_processes(turn_id: str) -> list[int]:
+    """This user's processes that carry the turn's id in their environment.
+
+    macOS hides the environment of its own binaries, such as /bin/sh, so those
+    are not found there.
+    """
+    entry = f"{tlc_tasks.TURN_ID_ENV}={turn_id}"
+    found: list[int] = []
+    if os.path.isdir("/proc"):
+        for name in os.listdir("/proc"):
+            if name.isdigit():
+                with contextlib.suppress(OSError), open(f"/proc/{name}/environ", "rb") as environ:
+                    if entry.encode() in environ.read().split(b"\0"):
+                        found.append(int(name))
+    else:
+        try:
+            listing = subprocess.run(
+                [shutil.which("ps") or "/bin/ps", "-A", "-E", "-ww", "-o", "pid=,command="],
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=10,
+            ).stdout
+        except (OSError, subprocess.SubprocessError):
+            return []
+        for line in listing.splitlines():
+            pid, _, command = line.strip().partition(" ")
+            if pid.isdigit() and entry in command.split():
+                found.append(int(pid))
+    return [pid for pid in found if pid != os.getpid()]
+
+
+def _stop_blocking_turn(proc: subprocess.Popen[bytes], turn_id: str) -> None:
+    """Stop a turn's process group and the processes it started elsewhere.
+
+    Claude Code runs each shell command in a session of its own, so only the
+    turn's id finds what those commands leave running.
+    """
+
+    def strays() -> list[int]:
+        # The group signal already reaches the adapter.
+        found = []
+        for pid in _turn_processes(turn_id):
+            with contextlib.suppress(OSError):
+                if os.getpgid(pid) != proc.pid:
+                    found.append(pid)
+        return found
+
+    group = Phase._group_exists(proc.pid)
+    if group:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(proc.pid, signal.SIGTERM)
+    for pid in strays():
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.kill(pid, signal.SIGTERM)
+    deadline = time.monotonic() + AGENT_TERMINATION_GRACE_SECONDS
+    while time.monotonic() < deadline and ((group and Phase._group_alive(proc)) or strays()):
+        time.sleep(0.1)
+    if group and Phase._group_alive(proc):
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(proc.pid, signal.SIGKILL)
+    for pid in strays():
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.kill(pid, signal.SIGKILL)
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        proc.wait(timeout=0.5)
 
 
 def _resume_state_path(log_file: Path) -> Path:
@@ -1603,15 +1668,16 @@ class Phase:
         # A phase may take over its own per-target execution (e.g. parallel
         # per-finding bug confirmation) instead of the default single-agent
         # `_launch` loop below. None = fall through to the single-agent loop.
-        alt = self.run_alternate(
-            ws,
-            names,
-            adapter=adapter,
-            claude_alias=claude_alias,
-            max_parallel=max_parallel,
-            max_turns=max_turns,
-            dry_run=dry_run,
-        )
+        with _cleanup_on_signal():
+            alt = self.run_alternate(
+                ws,
+                names,
+                adapter=adapter,
+                claude_alias=claude_alias,
+                max_parallel=max_parallel,
+                max_turns=max_turns,
+                dry_run=dry_run,
+            )
         if alt is not None:
             if not dry_run:
                 _refresh_target_indexes(ws, names)
@@ -2703,15 +2769,31 @@ def run_agent_blocking(
                 try:
                     tlc_tasks.prepare_environment(env, log_file, SPECULAR_ROOT)
                     silence_since = _start_silence_clock(log_file, silence_timeout)
-                    with subprocess.Popen(
-                        run_cmd,
-                        env=env,
-                        cwd=run_cwd,
-                        pass_fds=resumelib.inherited_run_lock_fds(),
-                    ) as proc:
-                        rc = _wait_blocking_turn(
-                            proc, tlc_wait_name, log_file, work_dir, silence_since, silence_timeout
+                    turn_id = env[tlc_tasks.TURN_ID_ENV] = secrets.token_hex(16)
+                    with _BLOCKING_TURNS_LOCK:
+                        # An interrupted pool's workers must not start another turn.
+                        if (
+                            _POLICY_TLC_WAIT_CANCEL.is_set()
+                            and threading.current_thread() is not threading.main_thread()
+                        ):
+                            raise PolicyTlcWaitCancelled
+                        proc = subprocess.Popen(
+                            run_cmd,
+                            env=env,
+                            cwd=run_cwd,
+                            start_new_session=True,
+                            pass_fds=resumelib.inherited_run_lock_fds(),
                         )
+                        _BLOCKING_TURNS.add(proc)
+                    with proc:
+                        try:
+                            rc = _wait_blocking_turn(
+                                proc, tlc_wait_name, log_file, work_dir, silence_since, silence_timeout
+                            )
+                        finally:
+                            with _BLOCKING_TURNS_LOCK:
+                                _BLOCKING_TURNS.discard(proc)
+                            _stop_blocking_turn(proc, turn_id)
                     if receipt is not None:
                         if policy_recovery.compaction_completed(receipt):
                             _resource_note_policy(work_dir, "compaction")

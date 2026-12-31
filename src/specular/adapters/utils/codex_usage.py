@@ -1,8 +1,11 @@
-"""Write the final cumulative usage reported by Codex for this thread."""
+"""Write the cumulative usage of a Codex thread."""
 
 from __future__ import annotations
 
+import glob
 import json
+import math
+import os
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -16,7 +19,10 @@ if TYPE_CHECKING:
 def counters(event: object) -> dict[str, int]:
     if not isinstance(event, dict) or event.get("type") != "turn.completed":
         return {}
-    raw = event.get("usage")
+    return _counts(event.get("usage"))
+
+
+def _counts(raw: object) -> dict[str, int]:
     if not isinstance(raw, dict):
         return {}
     counts: dict[str, int] = {}
@@ -43,10 +49,55 @@ def counters(event: object) -> dict[str, int]:
     return counts
 
 
+def _requests(session: str) -> list[tuple[str, dict[str, int]]]:
+    """Read the model and tokens of each request from the thread's session file.
+
+    Return nothing if any of them cannot be read. Older Codex versions do not save them.
+    """
+    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    requests = []
+    try:
+        [path] = (home / "sessions").rglob(f"rollout-*{glob.escape(session)}.jsonl")
+        with path.open(encoding="utf-8") as stream:
+            for line in stream:
+                if '"token_usage_record"' not in line:
+                    continue
+                record = json.loads(line)
+                if record["type"] != "token_usage_record":
+                    continue
+                name, counts = record["payload"].get("model") or "", _counts(record["payload"]["usage"])
+                if not counts or not isinstance(name, str):
+                    return []
+                requests.append((name, counts))
+    except (AttributeError, KeyError, OSError, TypeError, ValueError):
+        return []
+    return requests
+
+
+def _account(session: str, model: str, reported: dict[str, int]) -> tuple[dict[str, int], float | None, str | None]:
+    """Add up the saved requests, or use the reported total if they do not cover it.
+
+    The reported total leaves out requests that compact the context, and it cannot
+    be priced once it passes the size at which a single request costs more.
+    """
+    requests = _requests(session)
+    usage = {key: sum(counts.get(key, 0) for _, counts in requests) for key in reported}
+    if not requests or any(usage[key] < reported[key] for key in reported):
+        return reported, *estimate(model, reported)
+    if not model:
+        return usage, None, None
+    prices = [estimate(name or model, counts) for name, counts in requests]
+    costs = [cost for cost, _ in prices if cost is not None]
+    versions = {version for _, version in prices}
+    # The price table can be updated between two requests.
+    version = versions.pop() if len(versions) == 1 else None
+    return usage, math.fsum(costs) if version and len(costs) == len(prices) else None, version
+
+
 def write_usage(path: Path, status: StreamStatus, model: str) -> None:
     session = status.session_id if status.resume_ok else None
-    usage = counters(status.terminal_record) if session else {}
-    cost, version = estimate(model, usage) if usage else (None, None)
+    reported = counters(status.terminal_record) if session else {}
+    usage, cost, version = _account(session, model, reported) if session and reported else (reported, None, None)
     if not session:
         print("codex adapter: usage unavailable: exact thread.started ID was not captured", file=sys.stderr)
     elif not usage:

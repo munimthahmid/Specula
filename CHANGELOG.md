@@ -19,6 +19,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - The optional agent sandbox (`SPECULAR_SANDBOX=on`) now also supports OpenCode and Pi.
 - An agent that prints nothing for `--silence-timeout` minutes, for example while a test waits on standard input, is now stopped and its session resumed, at most 3 times. An agent is not stopped while a TLC task it started is running. Set the limit with `--silence-timeout=MIN` (default `70`), also when attaching with `--run-id`; `--silence-timeout=0` turns it off.
 - `--phase-time-limit=PHASE=MIN,...` stops a run when a phase takes too long, for example because its agent keeps working after its outputs are done. It prints how to continue the run. There is no limit by default.
+- On WSL2, `specular setup --check` warns that the Windows drive can fill up before the Linux virtual disk.
 
 ### Changed
 
@@ -51,6 +52,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Trace validation no longer leaves TLC state files in `/tmp/tlc_validation`. It now puts them in `TLC_STATE_DIR` or `TMPDIR` and deletes them when TLC ends. Before, `run_trace_validation` ignored both variables, and `run_trace_validation_parallel` ignored `TLC_STATE_DIR`.
 - Stopping a TLC run started with `run_model_check.sh` or `start_background.sh` now kills TLC 5 seconds later if it ignores the stop signal, for example because Java hangs. Before, the wrapper waited on it forever and TLC kept its memory reservation.
 - When TLC does not stop at its time limit, for example because Java hangs, Specular now kills it 5 seconds later. Before, it kept running and held its memory reservation.
+- Processes that a bug-confirmation agent leaves running when its turn ends are now stopped with the turn, including commands that Claude Code ran in sessions of their own. Before, they kept running after the turn succeeded and could still change its output.
+- Codex token counts and cost estimates now include the requests that compact the context. Long runs now also get a cost estimate with models whose price depends on the size of a request. Before, the cost was `N/A` once the whole run passed that size.
 
 ## [1.7.1] - 2026-12-19
 

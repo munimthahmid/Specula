@@ -27,11 +27,11 @@ An agent profile's `codex_profile` selects a Codex config profile, a file `$CODE
 
 ## Resource monitoring
 
-Specular reads the last completed turn from the Codex JSON event stream. Input includes cache reads and output includes reasoning. The total counts each token once. Resuming the same thread adds only the increase since its previous snapshot. Counts cover what Codex reports for the thread. Specular does not scan session files or add child threads separately.
+When a turn completes, Specular adds up the requests that Codex saved in the thread's own session file under `CODEX_HOME`. This includes the requests that compact the context, which the total in the Codex JSON event stream leaves out. Specular uses that total when the session file does not cover it, for example with an older Codex version. Input includes cache reads and output includes reasoning. The total counts each token once. Resuming the same thread adds only the increase since its previous snapshot. Specular does not add child threads separately.
 
 For an estimated OpenAI API cost, set `--model` or `CODEX_MODEL` to an exact model ID. Estimates use [Standard text rates](https://developers.openai.com/api/docs/pricing) for comparison, regardless of your subscription. The estimate excludes tools, speed surcharges and discounts. The usage JSON records the price table date and digest.
 
-The summary shows `N/A` when tokens are known but the cost cannot be estimated. This includes implicit models, named Codex profiles, missing rates and cache writes with unknown retention. For models with context tiers, the threshold applies per request. A thread total above that threshold cannot identify the individual rates. A change of price table during a resume also leaves the aggregate cost unavailable.
+The summary shows `N/A` when tokens are known but the cost cannot be estimated. This includes implicit models, named Codex profiles, missing rates and cache writes with unknown retention. For models with context tiers, the threshold applies per request. A request above that threshold has no estimate. Without saved requests, a thread total above it cannot identify the individual rates. A change of price table during a resume also leaves the aggregate cost unavailable.
 
 Specular cannot read the Codex quota, so it waits one hour after a rate limit.
 

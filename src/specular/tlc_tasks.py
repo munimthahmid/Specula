@@ -34,6 +34,9 @@ CLIENT_TIMEOUT_MS = (MAX_WAIT_SECONDS + 120) * 1000
 # a fixed 60 s) sets this in the server's environment, so each wait returns its
 # normal wait_timeout result in time and the agent simply waits again.
 WAIT_LIMIT_ENV = "SPECULAR_TLC_TOOL_WAIT_LIMIT"
+# Marks the processes of one blocking agent turn, which are stopped when it ends.
+# A TLC task outlives its turn, so its worker does not inherit it.
+TURN_ID_ENV = "SPECULAR_TURN_ID"
 _LAUNCHER_LOCKS: dict[tuple[Path, Path], tuple[Path, int]] = {}
 _LOCK_GUARD = threading.Lock()
 START_DESCRIPTION = (
@@ -263,6 +266,7 @@ async def start_tlc(
             stdout=log,
             stderr=subprocess.STDOUT,
             start_new_session=True,
+            env={key: value for key, value in os.environ.items() if key != TURN_ID_ENV},
         )
     # Worker owns the long check. Reap this direct child without tying its life to this request.
     threading.Thread(target=process.wait, daemon=True).start()
