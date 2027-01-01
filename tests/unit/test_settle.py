@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -116,6 +117,22 @@ def test_one_agent_gives_every_finding_its_final_verdict(cfg: C.ConfirmConfig) -
 
     # Settled findings are not paid for again.
     assert confirm(cfg, Agent()) == 0
+
+
+def test_scripts_run_with_a_time_limit_when_there_is_no_timeout_command(tmp_path: Path) -> None:
+    tools, folder = tmp_path / "bin", tmp_path / "group"
+    tools.mkdir()
+    for name in ("sh", "bash", "perl", "dirname", "head"):  # macOS has these, but not timeout
+        (tools / name).symlink_to(str(shutil.which(name)))
+    settle.write_group(folder, tmp_path)
+    replay = folder / "replay.sh"
+    replay.write_text(replay.read_text().replace("600", "1"))
+    (folder / "CR-D-1.sh").write_text("echo wrong; exit 3\n")
+    (folder / "CR-D-3.sh").write_text("echo started; while :; do :; done\n")
+    subprocess.run([tools / "sh", replay, "CR-D-1", "CR-D-3"], env={"PATH": str(tools)}, check=True, timeout=30)
+    assert (folder / "CR-D-1.log").read_text() == "wrong\n\n[exit 3]\n"
+    log = (folder / "CR-D-3.log").read_text()
+    assert log.startswith("started\n") and "[exit 0]" not in log
 
 
 @pytest.mark.parametrize(

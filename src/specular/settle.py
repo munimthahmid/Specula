@@ -53,8 +53,11 @@ def write_group(folder: Path, repo: Path) -> None:
         "# Run the named scripts and keep the output beside each one.\n"
         'cd "$(dirname "$0")" || exit\n'
         f"export SPECULAR_TARGET_REPO_DIR={shlex.quote(str(repo))}\n"
+        'limit="timeout -k 5 600"\n'
+        "# macOS has no timeout command.\n"
+        'command -v timeout >/dev/null || limit="perl -e alarm(600);exec(@ARGV)"\n'
         "for id; do\n"
-        '  timeout -k 5 600 bash "$id.sh" </dev/null >"$id.log" 2>&1\n'
+        '  $limit bash "$id.sh" </dev/null >"$id.log" 2>&1\n'
         '  printf \'\\n[exit %s]\\n\' "$?" >>"$id.log"\n'
         '  echo "== $id"; head -c 3000 "$id.log"\n'
         "done\n"
