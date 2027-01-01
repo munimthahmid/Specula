@@ -15,6 +15,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Use `specular run --checker=statehound` for experimental [Statehound](docs/Usage.md#statehound) model checking and simulation.
 - Use `specular run --checker=irontla` for experimental [IronTLA](docs/Usage.md#irontla) model checking and simulation.
 - Use `specular run --pipeline=frontier` with a [frontier LLM](docs/Usage.md#frontier-llms) to confirm code-analysis bugs at a lower cost. One agent settles up to five of them. This is experimental.
+- `specular analyze --pipeline=frontier` and `specular run --pipeline=frontier` review code alongside its history and record each suspected defect once in a checked ledger.
 - Specular automatically replays invariant violations from compatible checkers with TLC and flags unconfirmed traces.
 - The optional agent sandbox (`SPECULAR_SANDBOX=on`) now also supports OpenCode and Pi.
 - An agent that prints nothing for `--silence-timeout` minutes, for example while a test waits on standard input, is now stopped and its session resumed, at most 3 times. An agent is not stopped while a TLC task it started is running. Set the limit with `--silence-timeout=MIN` (default `70`), also when attaching with `--run-id`; `--silence-timeout=0` turns it off.

@@ -85,11 +85,12 @@ def _regular(path: Path) -> bool:
 def _brief_digest(work: Path) -> str:
     brief = work / modeling_brief.BRIEF
     digest = _sha(brief) if _regular(brief) else ""
-    companions = [path for path in modeling_brief.companions(work) if _regular(path)]
-    if not companions:
+    # A brief may refer to findings by ID. Their triggers and evidence live in the ledger.
+    attachments = [*modeling_brief.companions(work), modeling_brief.ledger(work)]
+    lines = [f"{path.name} {_sha(path)}" for path in attachments if _regular(path)]
+    if not lines:
         return digest
-    lines = [digest, *(f"{path.name} {_sha(path)}" for path in companions)]
-    return hashlib.sha256("\n".join(lines).encode()).hexdigest()
+    return hashlib.sha256("\n".join([digest, *lines]).encode()).hexdigest()
 
 
 def _read_findings(path: Path) -> list[dict[str, Any]]:

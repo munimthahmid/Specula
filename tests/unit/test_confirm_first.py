@@ -243,6 +243,26 @@ class TestSeal(Case):
         CF.discard(self.work)
         self.assertFalse(CF.sealed_exists(self.work))
 
+    def test_ledger_change_alone_invalidates_confirmation(self) -> None:
+        self.scenario_pass()
+        ledger = self.work / "defect-ledger.json"
+        original = json.dumps({"defects": [{"id": "D-1", "trigger": "first call"}]})
+        ledger.write_text(original)
+        CF.seal(self.work)
+        self.assertTrue(CF.has_current_seal(self.work))
+        ledger.write_text(original.replace("first call", "second call"))
+        self.assertFalse(CF.is_current(self.work))
+        ledger.write_text(original)
+        self.assertTrue(CF.is_current(self.work))
+        ledger.unlink()
+        self.assertFalse(CF.is_current(self.work))
+
+    def test_adding_a_ledger_invalidates_a_brief_only_seal(self) -> None:
+        self.scenario_pass()
+        CF.seal(self.work)
+        (self.work / "defect-ledger.json").write_text('{"defects":[{"id":"D-1"}]}')
+        self.assertFalse(CF.is_current(self.work))
+
     def test_companion_change_makes_the_seal_stale(self) -> None:
         brief_only = CF._brief_digest(self.work)
         self.assertEqual(brief_only, hashlib.sha256(BRIEF.encode()).hexdigest())  # unchanged without companions

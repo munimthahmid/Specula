@@ -4958,8 +4958,7 @@ def _expected_mc_ids(
 
 
 def _expected_brief_scenarios(work: Path) -> set[str] | None:
-    text = "\n".join(path.read_text(errors="replace") for path in modeling_brief.documents(work))
-    return {f"Scenario {number}" for number in re.findall(r"(?im)^#{2,4}\s+Scenario\s+(\d+)\s*:", text)}
+    return modeling_brief.scenarios(work)
 
 
 def _candidate_fingerprint(cfg: ConfirmConfig) -> str:
@@ -5136,11 +5135,8 @@ def _ledger_source(wd: Path) -> str:
 def _ledger_ids(wd: Path) -> list[str] | None:
     """Row ids of the defect ledger, or None when there is no readable ledger."""
     try:
-        doc = json.loads(modeling_brief.ledger(wd).read_text())
+        rows = modeling_brief.ledger_rows(wd)
     except (OSError, ValueError):
-        return None
-    rows = doc.get("defects") if isinstance(doc, dict) else None
-    if not isinstance(rows, list):
         return None
     ids: list[str] = []
     for row in rows:

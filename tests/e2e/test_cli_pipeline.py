@@ -473,6 +473,44 @@ class CliE2E(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("Unknown option: --byom", proc.stdout)
 
+    def test_fresh_frontier_analysis_rejects_stale_files_without_masking_quota_exit(self) -> None:
+        root, work = self.specroot(), self.workdir()
+        output = work / ".specular-output"
+        output.mkdir(exist_ok=True)
+        (output / "modeling-brief.md").write_text("Old analysis.")
+        (output / "analysis-report.md").write_text("Old report.")
+        (output / "defect-ledger.json").write_text('{"defects":[]}')
+        adapter = root / "scripts/launch/adapters/fake.sh"
+        adapter.write_text('#!/bin/sh\nexit "$FAKE_EXIT"\n')
+        adapter.chmod(0o755)
+        args = ["analyze", "--agent=fake", "--pipeline=frontier", "--artifact=.", "footest"]
+        for status, expected in [("75", 75), ("0", 1)]:
+            env = {"FAKE_EXIT": status, "SPECULAR_RATE_LIMIT_RETRIES": "0"}
+            proc = self.run_cli(root, args, cwd=work, extra_env=env)
+            self.assertEqual(proc.returncode, expected, proc.stdout + proc.stderr)
+        self.assertIn("previous analysis output was not refreshed", proc.stdout)
+        self.assertEqual((output / "modeling-brief.md").read_text(), "Old analysis.")
+
+    def test_frontier_analysis_fails_before_modeling_if_a_defect_was_lost(self) -> None:
+        root, work = self.specroot(), self.workdir()
+        adapter = root / "scripts/launch/adapters/fake.sh"
+        adapter.write_text("""#!/bin/sh
+set -eu
+cd "$SPECULAR_WORK_DIR"
+echo "$SPECULAR_PHASE" >> phases
+echo 'Check D-1 under concurrent writes.' > modeling-brief.md
+echo 'Reviewed writes.' > analysis-report.md
+echo '{"defects":[]}' > defect-ledger.json
+""")
+        adapter.chmod(0o755)
+        args = ["run", "--agent=fake", "--pipeline=frontier", "--artifact=.", "footest"]
+        proc = self.run_cli(root, args, cwd=work)
+        self.assertNotEqual(proc.returncode, 0)
+        run = self.sole_run_dir(root)
+        target = run / "footest/.specular-output"
+        self.assertEqual((target / "phases").read_text().split(), ["code_analysis"])
+        self.assertIn("missing defects cited in the modeling brief: D-1", (run / "pipeline.log").read_text())
+
     def test_frontier_settles_a_listed_defect(self) -> None:
         root, work = self.specroot(), self.workdir()
         artifact = work / "artifact"
@@ -491,9 +529,11 @@ cd "$SPECULAR_WORK_DIR"
 echo "$SPECULAR_PHASE" >> phases
 case "$SPECULAR_PHASE" in
   code_analysis)
+    grep -q '^# Find bugs in footest' "$prompt"
     echo '# Brief' > modeling-brief.md
     echo 'Observed a duplicate item.' > analysis-report.md
-    echo '{"defects":[{"id":"D-1","trigger":"resume","location":["report.py:3"],"wrong_behavior":"double count"}]}' > defect-ledger.json
+    echo '{"defects":[{"id":"D-1","trigger":"resume","location":["report.py:3"],"wrong_behavior":"double count",
+      "evidence":"Adds one on resume","category":"low-level","verification":"CR","scenario":null,"known":null}]}' > defect-ledger.json
     ;;
   bug_confirmation_turn)
     case "$log" in
@@ -563,9 +603,11 @@ for arg do case "$arg" in --log=*) log=${arg#*=} ;; esac; done
 cd "$SPECULAR_WORK_DIR"
 case "$log" in
   */agent.log)
+    echo '{"session_id":"analysis","total_cost_usd":1.25,"usage":{"input_tokens":1,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":1},"model_usage":{}}' > "${log%.log}.usage.json"
     echo '# Brief' > modeling-brief.md
     echo 'Observed a duplicate item.' > analysis-report.md
-    echo '{"defects":[{"id":"D-1","trigger":"resume","location":["report.py:1"],"wrong_behavior":"double count"}]}' > defect-ledger.json
+    echo '{"defects":[{"id":"D-1","trigger":"resume","location":["report.py:1"],"wrong_behavior":"double count",
+      "evidence":"Initial total is one","category":"low-level","verification":"CR","scenario":null,"known":null}]}' > defect-ledger.json
     ;;
   */.consolidate.log)
     echo '{"findings":[{"id":"CR-D-1","source":"code-review","title":"Duplicate item"}]}' > spec/candidates.json
@@ -600,12 +642,21 @@ esac
             os.kill(int(started[0].read_text()), 0)
 
         run_id = self.sole_run_dir(root).name
+        target = started[0].parent
+        ledger = target / "defect-ledger.json"
+        previous = ledger.read_bytes()
+        ledger.unlink()
+        missing = self.run_cli(root, ["run", f"--run-id={run_id}", "--skip-classification"], cwd=work)
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertIn("invalid defect-ledger.json", (self.sole_run_dir(root) / "pipeline.log").read_text())
+        ledger.write_bytes(previous)
         resumed = self.run_cli(root, ["run", f"--run-id={run_id}", "--skip-classification"], cwd=work)
         self.assertEqual(resumed.returncode, 0, resumed.stdout + resumed.stderr)
-        target = started[0].parent
         self.assertIn("| 1 | CR-D-1 | FALSE POSITIVE |", (target / ".confirmed-bugs.md").read_text())
-        # The summary includes what the grouped confirmation cost.
-        self.assertRegex((target / "summary.md").read_text(), r"\| Phase 4a \|.*\$3\.00 \|")
+        # Resuming confirmation must count the earlier analysis exactly once.
+        summary = (target / "summary.md").read_text()
+        self.assertRegex(summary, r"\| Phase 1 \|.*\$1\.25 \|")
+        self.assertRegex(summary, r"\| Phase 4a \|.*\$3\.00 \|")
 
     def test_byom_fake_adapter_completes_phase2_through_final_report(self) -> None:
         root = self.specroot()

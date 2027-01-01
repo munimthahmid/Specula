@@ -44,6 +44,7 @@ from specular import brief as modeling_brief
 from specular import (
     layout,
     output_contract,
+    persistent_findings,
     policy_recovery,
     quota,
     rename_check,
@@ -849,6 +850,7 @@ class Workspace:
         self.single = len(targets) == 1
         # phase-specific run options (e.g. validation/confirmation --repair)
         self.opts = opts or {}
+        self.previous_analysis: dict[str, dict[Path, tuple[int, int]]] = {}
         env_run_dir = os.environ.get("SPECULAR_RUN_DIR", "")
         configured_run_dir = Path(run_dir) if run_dir is not None else (Path(env_run_dir) if env_run_dir else None)
         if configured_run_dir is not None and not configured_run_dir.is_absolute():
@@ -2869,13 +2871,28 @@ def run_agent_blocking(
             raise
 
 
-class CodeAnalysisPhase(Phase):
+class PipelinePhase(Phase):
+    """Phases with a choice of pipeline, including when launched on their own."""
+
+    def parse_flag(self, arg: str, extra: dict[str, str | bool]) -> bool:
+        if not arg.startswith("--pipeline="):
+            return False
+        extra["pipeline"] = arg.removeprefix("--pipeline=")
+        return True
+
+    def validate_options(self, extra: dict[str, str | bool]) -> str | None:
+        if extra.get("pipeline", "standard") not in PIPELINES:
+            return f"Invalid options: --pipeline must be {' or '.join(PIPELINES)}"
+        return None
+
+
+class CodeAnalysisPhase(PipelinePhase):
     key = "code_analysis"
     next_phase_key = "spec_generation"
     title = "Specular — Code Analysis Batch Runner"
     usage = r"""
 Batch launcher: spawn one agent per target system for code analysis.
-Each agent follows the code-analysis skill methodology and produces a modeling brief.
+Each agent produces a modeling brief and a ledger of suspected defects.
 
 Usage:
   specular analyze [options] "name|github|lang|reference" [...]
@@ -2891,6 +2908,8 @@ Batch (run from a directory containing multiple targets):
     "sofa-jraft|sofastack/sofa-jraft|Java|Raft (Ongaro 2014)"
 
 Options:
+  --pipeline=MODE     standard (default), or frontier (experimental, only for frontier LLMs).
+                      Frontier reviews each operation with its history and records each suspicion once.
   --dry-run           Print commands without executing
   --check             Only verify repos exist
   --max-parallel=N    Max concurrent agents (default: 1)
@@ -2946,6 +2965,38 @@ Options:
         wd = ws.work_dir(name)
         return {"log": wd / "agent.log", "pid": wd / "agent.pid", "prompt": wd / ".prompt.md", "mkdirs": [wd]}
 
+    def prepare_fresh_outputs(self, ws: Workspace, name: str) -> None:
+        """Retain previous files for reference, but require a fresh handoff on a new analysis."""
+        if ws.opts.get("pipeline") == "frontier":
+            paths = modeling_brief.outputs(ws.work_dir(name))
+            ws.previous_analysis[name] = {p: stamp for p in paths if (stamp := progress.file_stamp(p))}
+
+    def finalize_outputs(
+        self, ws: Workspace, names: list[str], *, adapter: Path, dry_run: bool
+    ) -> list[tuple[str, int]]:
+        if dry_run or ws.opts.get("pipeline") != "frontier":
+            return []
+        failures = []
+        for name in names:
+            work = ws.work_dir(name)
+            previous = ws.previous_analysis.get(name, {})
+            unchanged = [p.name for p, stamp in previous.items() if progress.file_stamp(p) == stamp]
+            if unchanged:
+                print(f"  {name}: previous analysis output was not refreshed: {', '.join(unchanged)}")
+                failures.append((name, 1))
+                continue
+            try:
+                modeling_brief.validate_ledger(work)
+                modeling_brief.link_ledger(work)
+            except (OSError, ValueError) as exc:
+                print(f"  {name}: invalid {modeling_brief.LEDGER}: {exc}")
+                failures.append((name, 1))
+                continue
+            if not output_contract.has_content(work / "analysis-report.md"):
+                print(f"  {name}: missing or empty analysis-report.md")
+                failures.append((name, 1))
+        return failures
+
     def build_prompt(self, ws: Workspace, target: str) -> str:
         # maxsplit=3: bash `IFS='|' read -r name github lang reference` folds any
         # further '|'-separated content (pipes included) into the reference field.
@@ -2954,6 +3005,21 @@ Options:
         name, github, language, reference = parts[0], parts[1], parts[2], parts[3]
         repo_dir = ws.find_repo_dir(name)
         work_dir = ws.work_dir(name)
+        if ws.opts.get("pipeline") == "frontier":
+            prompt = render(
+                "analysis",
+                name=name,
+                github=github or "not supplied",
+                language=language or "code",
+                reference=reference or "project documentation and tests",
+                repo=repo_dir,
+                work_dir=str(work_dir),
+            )
+            if persistent_findings.index(work_dir):
+                prompt += render("optional/analysis-history", work_dir=str(work_dir), root=str(SPECULAR_ROOT))
+            if any(p.is_file() for p in modeling_brief.outputs(work_dir)):
+                prompt += "\nRewrite the existing brief, report and ledger for this run. Update or retire any companion briefs.\n"
+            return self._with_extra(ws, name, prompt + notes_section(work_dir, first=True))
         prompt = f"""# Code Analysis Task
 
 You are analyzing the following system:
@@ -3080,7 +3146,7 @@ Prerequisites:
         name = self.target_name(target)
         wd = ws.work_dir(name)
         spec_dir = wd / "spec"
-        brief = wd / "modeling-brief.md"
+        brief = modeling_brief.inputs(wd)
         repo_dir = ws.find_repo_dir(name)
         byom_path = _byom_path()
         if byom_path is not None:
@@ -3857,7 +3923,7 @@ In `spec/findings.json`, set the top-level boolean `workflow_complete` to true o
         )
 
 
-class BugConfirmationPhase(Phase):
+class BugConfirmationPhase(PipelinePhase):
     key = "bug_confirmation"
     next_phase_key = "bug_classification"
     handoff_inputs = ("spec/bug-report.md", "modeling-brief.md")
@@ -3911,9 +3977,6 @@ Prerequisites:
     check_fail_msg = "ERROR: Missing prerequisites. Run full pipeline first."
 
     def parse_flag(self, arg: str, extra: dict[str, str | bool]) -> bool:
-        if arg.startswith("--pipeline="):
-            extra["pipeline"] = arg[len("--pipeline=") :]
-            return True
         if arg == "--legacy-confirm":
             extra["legacy"] = True
             return True
@@ -3935,7 +3998,7 @@ Prerequisites:
         if arg in ("--scenarios-only", "--after-scenarios"):
             extra[arg[2:].replace("-", "_")] = True
             return True
-        return False
+        return super().parse_flag(arg, extra)
 
     def default_max_parallel(self, extra: dict[str, str | bool]) -> int:
         return 1 if extra.get("legacy") else 4
@@ -3943,8 +4006,8 @@ Prerequisites:
     def validate_options(self, extra: dict[str, str | bool]) -> str | None:
         if extra.get("legacy") and extra.get("debate"):
             return "Invalid options: --legacy-confirm and --debate cannot be used together"
-        if extra.get("pipeline", "standard") not in PIPELINES:
-            return f"Invalid options: --pipeline must be {' or '.join(PIPELINES)}"
+        if error := super().validate_options(extra):
+            return error
         if extra.get("legacy") and extra.get("pipeline") == "frontier":
             return "Invalid options: --legacy-confirm and --pipeline=frontier cannot be used together"
         if extra.get("legacy") and "repair_round" in extra:
@@ -4954,7 +5017,7 @@ Review the code analysis outputs for quality and completeness.
 
 ## Files to Review
 
-- Modeling Brief: {wd}/modeling-brief.md
+- Modeling Brief: {modeling_brief.inputs(wd)}
 - Analysis Report: {wd}/analysis-report.md
 
 ## Review Checklist

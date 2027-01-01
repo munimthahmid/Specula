@@ -269,12 +269,13 @@ def test_groups_are_small_even_and_follow_the_code() -> None:
     assert settle.groups({"CR-1": {}}) == [["CR-1"]]
 
 
-def test_the_option_reaches_confirmation_and_survives_a_resume() -> None:
+def test_the_option_reaches_analysis_and_confirmation_and_survives_a_resume() -> None:
     pipeline, restored = pipelinelib.Pipeline(), pipelinelib.Pipeline()
     assert pipeline.parse_args(["--pipeline=frontier", "T|g|l|r"]) is None and restored.parse_args([]) is None
     restored._restore_resume_configuration(pipeline._resume_configuration_document())
-    assert "--pipeline=frontier" in restored._phase_args(["T"], phase="confirm")
-    for phase in ("analyze", "specgen", "harness", "validate", "classify", "repair"):
+    for phase in ("analyze", "confirm"):
+        assert "--pipeline=frontier" in restored._phase_args(["T"], phase=phase)
+    for phase in ("specgen", "harness", "validate", "classify", "repair"):
         assert "--pipeline=frontier" not in restored._phase_args(["T"], phase=phase)
     assert "--pipeline=frontier" not in restored._phase_args(["T"], pre=["--repair-round=1"], phase="confirm")
     assert pipelinelib.Pipeline().parse_args(["--legacy-confirm", "--pipeline=frontier"]) == 1

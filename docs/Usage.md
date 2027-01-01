@@ -329,13 +329,21 @@ The default pipeline, `standard`, guides the agent closely so that it also works
 specular run --pipeline=frontier --model=claude-opus-5-6 --artifact=/path/to/source "name|owner/repository|language|reference"
 ```
 
-It currently changes how the defects that code analysis lists are confirmed:
+### Code analysis
+
+Frontier follows each operation from the caller to the result, checking tests and past fixes alongside the current code. It looks for differences between equivalent paths and for failures that depend on the order of events. Code analysis keeps your selected effort.
+
+Each suspected defect appears once in `defect-ledger.json`, including untested and previously reported cases. The modeling brief refers to those IDs and describes the open questions for model checking. The analysis report records coverage, exclusions and gaps. Specular checks the ledger before passing it on. An empty list is valid.
+
+To run just this step, use `specular analyze --pipeline=frontier --model=claude-opus-5-6 --artifact=/path/to/source "name|owner/repository|language|reference"`. A fresh analysis must rewrite the previous outputs. Resuming an interrupted analysis keeps work in progress. Changing the ledger invalidates earlier results saved by `--confirm-first=continue`.
+
+### Confirmation
 
 - **One agent for several defects.** By default each defect gets its own agent. Here one fresh agent settles up to five defects in nearby code, and its answer is final.
 - **Clear answers.** Each defect is real, a false alarm, already reported, harmless today, or can't be shown on this machine. The agent proves every real bug with a test.
 - **Medium effort.** This step uses `medium` unless you set `--effort`, `SPECULAR_EFFORT` or the agent's own effort variable. The other steps keep their effort.
 
-Scenarios and model-checking findings still get one agent each. So far we have measured this pipeline with Claude Opus 5.6.
+Scenarios and model-checking findings still get one agent each. We tested grouped confirmation with Claude Opus 5.6 and focused code analysis with GPT-6.3 Astra. Savings depend on the target and how many findings go to later phases.
 
 `--pipeline=frontier` cannot be combined with `--agent-config`, `--legacy-confirm` or incremental CI. It does not change confirmation with `--confirm-debate` or in repair rounds.
 
@@ -608,8 +616,8 @@ Most users should run `specular run`, which executes every step in order. The co
 
 | Command | What it does | Required input | Main output |
 |---|---|---|---|
-| `analyze` | Launches an agent to inspect the source, mine Git history and issues, identify evidence-backed modeling Scenarios, and decide what should be modeled | Target source and the four-field target descriptor | `modeling-brief.md`, `analysis-report.md` |
-| `specgen` | Converts the modeling brief into code-faithful TLA+ specifications | Source and `modeling-brief.md` | `spec/base.tla`, `spec/MC.tla`, `spec/Trace.tla`, configs, and `instrumentation-spec.md` |
+| `analyze` | Launches an agent to inspect the source, mine Git history and issues, identify evidence-backed modeling Scenarios, and decide what should be modeled | Target source and the four-field target descriptor | `modeling-brief.md`, `defect-ledger.json`, `analysis-report.md` |
+| `specgen` | Converts the modeling brief into code-faithful TLA+ specifications | Source, `modeling-brief.md` and any referenced ledger or companion files | `spec/base.tla`, `spec/MC.tla`, `spec/Trace.tla`, configs, and `instrumentation-spec.md` |
 | `harness` | Instruments the implementation and runs test scenarios to collect execution traces | Source and generated specifications | `harness/` and `traces/*.ndjson` |
 | `validate` | Checks real traces against the specification, runs TLC, and investigates counterexamples | Source, specifications, harness, and traces | `spec/bug-report.md`, `spec/findings.json`, TLC output, and `spec/changelog.md` |
 | `confirm` | Audits and reproduces each candidate bug against the real implementation | Source, modeling brief, and bug report | `confirmed-bugs.md`, reproduction tests, and any repair requests |

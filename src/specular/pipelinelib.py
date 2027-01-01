@@ -43,6 +43,7 @@ from typing import Any
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
     sys.modules["specular.pipelinelib"] = sys.modules[__name__]
+from specular import brief as modeling_brief
 from specular import (
     ci_init,
     ci_verdict,
@@ -211,7 +212,7 @@ Options:
   --legacy-confirm       Phase 4a: single-agent confirmation instead of the default parallel per-finding
   --pipeline=MODE        standard (default), or frontier (experimental): fewer, larger steps that cost less. Use
                          frontier only if every phase runs on a frontier LLM such as Claude Opus 5.6 or GPT-6.3 Astra.
-                         For now one agent settles up to five code-analysis findings together, at medium effort
+                         Review each operation with its history and confirm up to five related findings together
   --confirm-debate       Phase 4a: add the adversarial Challenger debate (parallel mode; default off)
   --max-repair-rounds=N  Global repair-loop round cap; unresolved requests are then filed under deferred/ (default: 10; 0 = unlimited)
   --reconfirm-all        Repair loop: confirm every current violation again after each repair, instead of
@@ -1072,7 +1073,7 @@ class Pipeline:
             if current:
                 continue
             if confirm_first.sealed_exists(work):
-                log(f"{name}: the modeling brief changed; discarding the earlier Scenario confirmation")
+                log(f"{name}: the modeling brief or ledger changed; discarding the earlier Scenario confirmation")
                 confirm_first.discard(work)
             pending.append(name)
         return pending
@@ -3857,7 +3858,7 @@ class Pipeline:
         selection = self._agent_selection(phase, fallback=fallback)
         args = list(pre or [])
         repair = any(arg.startswith("--repair-round=") for arg in args)
-        if self.pipeline == "frontier" and phase == "confirm" and not repair:
+        if self.pipeline == "frontier" and phase in {"analyze", "confirm"} and not repair:
             args.append("--pipeline=frontier")
         if self.max_parallel is not None:
             args.append(f"--max-parallel={self.max_parallel}")
@@ -4969,6 +4970,13 @@ class Pipeline:
                 self.run_review("analysis", names)
         else:
             log("Skipping Phase 1 (--skip-analysis)")
+            if self.pipeline == "frontier" and not self.dry_run and self.byom_path is None:
+                for name in names:
+                    try:
+                        modeling_brief.validate_ledger(Path(self.get_work_dir(name)), allow_legacy=True)
+                    except (OSError, ValueError) as exc:
+                        log(f"ERROR: {name}: invalid {modeling_brief.LEDGER}: {exc}")
+                        raise SystemExit(1) from None
 
         if self.confirm_first == "continue":
             self.run_confirm_first_stage(names)

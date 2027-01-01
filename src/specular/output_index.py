@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote_from_bytes
 
-from specular import confirm_first, output_contract, summary_view
+from specular import brief, confirm_first, output_contract, summary_view
 from specular.ci_init import BASELINE_FILENAME
 from specular.finding_reports import CONFIRMATION, record_path
 from specular.notes import INDEX_FILENAME as NOTES_INDEX_FILENAME
@@ -291,6 +291,10 @@ def render_target_index(name: str, work_dir: Path, *, pipeline_log: Path | None 
         if shown:
             step += 1
             lines.append(f"| {step} | {' · '.join(shown)} | {description} |")
+
+    ledger = brief.ledger(work_dir)
+    if _is_file_under(work_dir, ledger):
+        lines += ["", f"- {_link('Defect ledger', ledger, work_dir)} — Suspected defects from code analysis"]
 
     models = [
         _link(path.name, path, work_dir)
